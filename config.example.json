@@ -124,7 +124,7 @@
       "modelPreset": "main",
       "reasoningEffort": "medium",
       "maxToolIterations": 25,
-      "idleCompactAfterMinutes": 30,
+      "idleCompactAfterMinutes": 360,
       "fallbackModels": [
         "main",
         "hydrogen_low",
@@ -136,7 +136,7 @@
       "dream": {
         "enabled": true,
         "intervalH": 6,
-        "modelOverride": "emergency_fallback"
+        "modelOverride": "hydrogen_low"
       }
     }
   },

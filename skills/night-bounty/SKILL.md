@@ -14,13 +14,16 @@ description: Двухконтурный автономный добытчик з
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py code
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py code rust
 
-# 2. Безопасно склонировать задачу в /tmp/night_bounty_sandbox (авто-проверка build.rs/setup.py на трояны!):
+# 2. Безопасно склонировать задачу Worker-First в изолированный Fedora 44 контейнер `bounty-builder-sandbox` (без 100 MB лимита `/tmp` и с анти-дубликатом `income/submitted_bounties.json`!):
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py stage 1
 
-# 3. Изучить код в /tmp/night_bounty_sandbox/<id>, написать фикс, прогнать локальные тесты, затем упаковать патч в Telegram:
+# 3. Разбирать код, компилировать и гонять тесты СТРОГО внутри `bounty-builder-sandbox` через `/worker`:
+python3 /home/nanobot/.nanobot/workspace/skills/bounty-worker/scripts/worker_ctl.py exec <bounty_id> "cargo test" # или pytest / go test / pnpm test
+
+# 4. Упаковать валидированный diff из воркера в Telegram на аппрув:
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py package <bounty_id> "fix: resolve issue with unit tests"
 
-# 4. Оператор в Telegram жмёт `/bounty approve <bounty_id>` -> патч выгружается / автоматически открывает PR с `/claim`!
+# 5. Оператор в Telegram жмёт `/bounty approve <bounty_id>` -> открывает PR с `/claim` и фиксирует в `income/submitted_bounties.json`!
 ```
 
 ## 2. Контур 2: Huntr AI/ML & Rust OSS Bug-Bounty Scanner (`$500 – $4,000`)

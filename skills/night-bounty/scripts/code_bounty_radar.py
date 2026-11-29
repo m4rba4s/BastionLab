@@ -115,7 +115,64 @@ def _extract_algora_comment_usd(comments_url: str) -> int:
     return 0
 
 
+def _load_submitted_bounty_map() -> dict[str, dict[str, Any]]:
+    """Return map of already-submitted/exported bounties (by id and repo#issue) to prevent duplicate work."""
+    submitted: dict[str, dict[str, Any]] = {}
+    ledger = WORKSPACE / "income" / "submitted_bounties.json"
+    if ledger.is_file():
+        try:
+            for item in json.loads(ledger.read_text(encoding="utf-8")):
+                if not isinstance(item, dict):
+                    continue
+                bid = str(item.get("id") or "")
+                key2 = f"{item.get('repo')}#{item.get('issue_number')}"
+                if bid:
+                    submitted[bid] = item
+                if item.get("repo") and item.get("issue_number"):
+                    submitted[key2] = item
+        except Exception:
+            pass
+    if STAGED_DIR.is_dir():
+        for fp in STAGED_DIR.glob("*.json"):
+            try:
+                rec = json.loads(fp.read_text(encoding="utf-8"))
+                if rec.get("status") in ("SUBMITTED_PR", "APPROVED_EXPORTED"):
+                    bid = str(rec.get("id") or fp.stem)
+                    key2 = f"{rec.get('repo')}#{rec.get('issue_number')}"
+                    submitted.setdefault(bid, rec)
+                    if rec.get("repo") and rec.get("issue_number"):
+                        submitted.setdefault(key2, rec)
+            except Exception:
+                continue
+    return submitted
+
+
+def _worker_clone(clone_url: str, workspace_id: str) -> tuple[bool, str]:
+    """Clone directly inside isolated Fedora 44 bounty-builder-sandbox (6 GB RAM / 600 GB disk, no 100MB /tmp cap)."""
+    wtok_file = WORKSPACE / ".worker_token"
+    wtok = os.environ.get("BOUNTY_WORKER_TOKEN", "").strip() or (
+        wtok_file.read_text(encoding="utf-8").strip() if wtok_file.is_file() else ""
+    )
+    if not wtok:
+        return False, "worker token missing"
+    worker_url = os.environ.get("BOUNTY_WORKER_URL", "http://bounty-worker:18798").rstrip("/")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        wreq = urllib.request.Request(
+            f"{worker_url}/v1/clone",
+            data=json.dumps({"url": clone_url, "workspace_id": workspace_id}).encode("utf-8"),
+            headers={"X-Worker-Token": wtok, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(wreq, timeout=180) as wresp:
+            body = json.loads(wresp.read(256 * 1024).decode("utf-8", "ignore"))
+            return wresp.status == 200, str(body.get("path") or f"/work/repos/{workspace_id}")
+    except Exception as exc:
+        return False, str(exc)
+
+
 def scan_code_bounties(lang_filter: str = "", min_usd: int = 50, limit: int = 10) -> list[dict[str, Any]]:
+    submitted_map = _load_submitted_bounty_map()
     queries = [
         (
             'is:issue is:open no:assignee commenter:algora-pbc[bot] -label:"💰 Rewarded" '
@@ -166,11 +223,16 @@ def scan_code_bounties(lang_filter: str = "", min_usd: int = 50, limit: int = 10
         if not repo_slug or SCAM_REPO_PATTERNS.search(repo_slug):
             continue
 
+        issue_num = it.get("number")
+        bid_cand = f"cb_{repo_slug.replace('/', '_')}_{issue_num}"
+        if bid_cand in submitted_map or f"{repo_slug}#{issue_num}" in submitted_map:
+            continue
+
         body = str(it.get("body") or "")
         if "manual pull requests from human engineers are not reviewed" in body.lower():
             continue
 
-        # Verify repo legitimacy first (stars >= 20, not fork, not archived)
+        # Verify repo legitimacy first (stars >= 15, not fork, not archived)
         if repo_slug not in repo_cache:
             if len(repo_cache) >= max_repo_calls:
                 continue
@@ -186,6 +248,7 @@ def scan_code_bounties(lang_filter: str = "", min_usd: int = 50, limit: int = 10
         is_fork = bool(rmeta.get("fork"))
         archived = bool(rmeta.get("archived"))
         lang = str(rmeta.get("language") or "Multi")
+        size_kb = int(rmeta.get("size") or 0)
 
         if is_fork or archived or stars < 15:
             continue
@@ -204,14 +267,15 @@ def scan_code_bounties(lang_filter: str = "", min_usd: int = 50, limit: int = 10
         score = min(130, (usd // 10) + lang_bonus + min(30, stars // 150) - competition_penalty)
 
         verified.append({
-            "id": f"cb_{repo_slug.replace('/', '_')}_{it.get('number')}",
+            "id": bid_cand,
             "repo": repo_slug,
-            "issue_number": it.get("number"),
+            "issue_number": issue_num,
             "title": title,
             "usd": usd,
             "language": lang,
             "stars": stars,
             "comments": comments,
+            "repo_size_kb": size_kb,
             "score": score,
             "url": url,
             "clone_url": f"https://github.com/{repo_slug}.git",
@@ -245,7 +309,8 @@ def audit_build_scripts(repo_dir: Path) -> list[str]:
 
 
 def stage_code_bounty(target: str) -> dict[str, Any]:
-    """Safely shallow-clone a bounty repo, screen for build-script traps, and prepare workspace."""
+    """Safely stage a bounty repo (Worker-First into isolated Fedora 44 bounty-builder-sandbox) with anti-duplicate lock."""
+    submitted_map = _load_submitted_bounty_map()
     bounties = []
     if LIVE_BOUNTIES_JSON.is_file():
         try:
@@ -279,60 +344,66 @@ def stage_code_bounty(target: str) -> dict[str, Any]:
             "usd": _extract_usd(str(it.get("title") or ""), str(it.get("body") or "")),
             "language": str(rmeta.get("language") or "Unknown"),
             "stars": int(rmeta.get("stargazers_count") or 0),
+            "repo_size_kb": int(rmeta.get("size") or 0),
             "url": target.strip(),
             "clone_url": f"https://github.com/{repo_slug}.git",
             "body_excerpt": str(it.get("body") or "")[:3000],
         }
 
-    SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
-    # Prune older sandboxes if > 3 exist to keep /tmp tiny
-    existing = sorted([p for p in SANDBOX_ROOT.iterdir() if p.is_dir()], key=lambda p: p.stat().st_mtime)
-    while len(existing) >= 3:
-        shutil.rmtree(existing.pop(0), ignore_errors=True)
+    # Anti-duplicate guard: NEVER overwrite or re-stage an already submitted PR!
+    key2 = f"{chosen['repo']}#{chosen['issue_number']}"
+    prev = submitted_map.get(chosen["id"]) or submitted_map.get(key2)
+    if prev:
+        pr_url = prev.get("pr_url") or prev.get("status")
+        raise RuntimeError(
+            f"DUPLICATE BLOCKED: `{chosen['id']}` ({key2}) уже сдан ({pr_url})! Выбери свежую задачу из `/bounty code`."
+        )
 
+    # 1. Worker-First: clone directly into isolated Fedora 44 bounty-builder-sandbox (6 GB RAM / 600 GB disk)
+    worker_synced, worker_info = _worker_clone(chosen["clone_url"], chosen["id"])
+
+    # 2. Local lightweight mirror in /tmp ONLY if repo is small (<= 90 MB) — heavy repos stay strictly in worker!
     dest = SANDBOX_ROOT / chosen["id"]
-    if dest.exists():
-        shutil.rmtree(dest, ignore_errors=True)
+    est_kb = int(chosen.get("repo_size_kb") or 0)
+    total_bytes = 0
+    poison_alerts: list[str] = []
+    local_cloned = False
 
-    subprocess.run(
-        [
-            "git", "clone", "--depth", "1", "--single-branch",
-            "-c", "core.hooksPath=/dev/null",
-            chosen["clone_url"], str(dest),
-        ],
-        capture_output=True, text=True, timeout=60, check=True,
-    )
+    if (not worker_synced) or est_kb <= 90_000:
+        SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
+        existing = sorted([p for p in SANDBOX_ROOT.iterdir() if p.is_dir()], key=lambda p: p.stat().st_mtime)
+        while len(existing) >= 3:
+            shutil.rmtree(existing.pop(0), ignore_errors=True)
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
 
-    # Enforce 100 MB cap
-    total_bytes = sum(f.stat().st_size for f in dest.rglob("*") if f.is_file())
-    if total_bytes > 100 * 1024 * 1024:
-        shutil.rmtree(dest, ignore_errors=True)
-        raise RuntimeError(f"Repo exceeds 100 MB sandbox safety cap ({total_bytes // (1024*1024)} MB)")
-
-    poison_alerts = audit_build_scripts(dest)
-    worker_synced = False
-    if not poison_alerts:
-        try:
-            wtok_file = WORKSPACE / ".worker_token"
-            wtok = wtok_file.read_text(encoding="utf-8").strip() if wtok_file.is_file() else os.environ.get("BOUNTY_WORKER_TOKEN", "")
-            if wtok:
-                wreq = urllib.request.Request(
-                    "http://bounty-worker:18798/v1/clone",
-                    data=json.dumps({"url": chosen["clone_url"], "workspace_id": chosen["id"]}).encode("utf-8"),
-                    headers={"X-Worker-Token": wtok, "Content-Type": "application/json"},
-                    method="POST",
+        subprocess.run(
+            [
+                "git", "clone", "--depth", "1", "--single-branch",
+                "-c", "core.hooksPath=/dev/null",
+                chosen["clone_url"], str(dest),
+            ],
+            capture_output=True, text=True, timeout=90, check=True,
+        )
+        total_bytes = sum(f.stat().st_size for f in dest.rglob("*") if f.is_file())
+        if total_bytes > 100 * 1024 * 1024:
+            shutil.rmtree(dest, ignore_errors=True)
+            if not worker_synced:
+                raise RuntimeError(
+                    f"Repo exceeds 100 MB core /tmp cap ({total_bytes // (1024*1024)} MB) and worker bridge failed: {worker_info}"
                 )
-                with urllib.request.urlopen(wreq, timeout=90) as wresp:
-                    worker_synced = wresp.status == 200
-        except Exception:
-            worker_synced = False
+        else:
+            local_cloned = True
+            poison_alerts = audit_build_scripts(dest)
 
     STAGED_DIR.mkdir(parents=True, exist_ok=True)
     record = {
         **chosen,
-        "sandbox_path": str(dest),
+        "sandbox_path": str(dest) if local_cloned else "",
+        "worker_only": bool(worker_synced and not local_cloned),
         "worker_workspace_id": chosen["id"] if worker_synced else "",
-        "repo_size_mb": round(total_bytes / (1024 * 1024), 2),
+        "worker_path": worker_info if worker_synced else "",
+        "repo_size_mb": round((total_bytes / (1024 * 1024)) if total_bytes else (est_kb / 1024.0), 2),
         "poison_alerts": poison_alerts,
         "safe_to_build": len(poison_alerts) == 0,
         "staged_at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
@@ -355,30 +426,39 @@ def main() -> int:
         if not ns.target:
             print("Usage: code_bounty_radar.py stage <index_or_issue_url>")
             return 1
-        rec = stage_code_bounty(ns.target)
+        try:
+            rec = stage_code_bounty(ns.target)
+        except RuntimeError as exc:
+            print(f"⛔ {exc}")
+            return 1
         print(f"🛠️ **[CODE BOUNTY STAGED | `{rec['id']}`]**")
         print(f"• **Issue**: [{rec['repo']}#{rec['issue_number']}] {rec['title']} (`${rec['usd']}`)")
-        print(f"• **Sandbox**: `{rec['sandbox_path']}` (`{rec['repo_size_mb']} MB`, `{rec['language']}`)")
+        if rec.get("worker_workspace_id"):
+            print(f"• **🏗️ Isolated Fedora 44 Worker**: `bounty-builder-sandbox` -> `{rec.get('worker_path')}` (используй `/worker exec {rec['id']} \"...\"`)")
+        if rec.get("sandbox_path"):
+            print(f"• **Local Mirror**: `{rec['sandbox_path']}` (`{rec['repo_size_mb']} MB`, `{rec['language']}`)")
+        else:
+            print(f"• **Mode**: `WORKER-ONLY` (`~{rec['repo_size_mb']} MB` heavy repo — сборки/тесты/редактирование строго в `bounty-builder-sandbox`!)")
         if rec["poison_alerts"]:
             print(f"• 🚨 **POISON GUARD BLOCKED BUILD**: `{rec['poison_alerts']}`")
         else:
-            print("• ✅ **Build-Script Security Audit**: `CLEAN` (безопасно писать патч и гонять тесты)")
+            print("• ✅ **Build-Script Security Audit**: `CLEAN` (безопасно писать патч и гонять тесты в `bounty-builder-sandbox`)")
             print(f"• 👉 После подготовки патча сохрани diff через `/bounty package {rec['id']}` и подтверди `/bounty approve {rec['id']}`.")
         return 0
 
     items = scan_code_bounties(lang_filter=ns.lang, min_usd=ns.min_usd, limit=ns.limit)
     if not items:
-        print("⚠️ Живых верифицированных код-баунти по фильтру сейчас не найдено.")
+        print("⚠️ Живых верифицированных (ещё не сданных) код-баунти по фильтру сейчас не найдено.")
         return 0
 
-    print(f"💰 **[CODE BOUNTY RADAR | НАЙДЕНО {len(items)} ЖИВЫХ ЗАДАЧ С ВЫПЛАТАМИ]**")
+    print(f"💰 **[CODE BOUNTY RADAR | НАЙДЕНО {len(items)} СВЕЖИХ НЕЗАКРЫТЫХ ЗАДАЧ С ВЫПЛАТАМИ]**")
     for idx, b in enumerate(items, 1):
         print(
             f"{idx}. **`${b['usd']}`** | **[{b['repo']}#{b['issue_number']}]** ({b['language']}, ★{b['stars']}, 💬{b['comments']})\n"
             f"   📌 {b['title'][:95]}\n"
             f"   🔗 `{b['url']}`"
         )
-    print("\n💡 Склонировать в безопасную песочницу на разбор: `/bounty stage 1` (или `/bounty stage <url>`)")
+    print("\n💡 Склонировать в изолированный Fedora 44 воркер `bounty-builder-sandbox`: `/bounty stage 1` (или `/bounty stage <url>`)")
     return 0
 
 

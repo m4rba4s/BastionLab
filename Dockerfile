@@ -30,9 +30,10 @@ RUN pip install --no-cache-dir --user \
              /home/nanobot/.local/bin/clang++ /home/nanobot/.local/bin/x86_64-w64-mingw32-gcc \
              /home/nanobot/.local/bin/x86_64-w64-mingw32-g++
 
-# Overlay BastionLab cognitive, affective, key-resilience & Telegram lockdown extensions into nanobot site-packages
+# Overlay BastionLab cognitive, affective, operational-truth, key-resilience & Telegram lockdown extensions into nanobot site-packages
 COPY --chown=nanobot:nanobot core_extensions/synapse_redis.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/synapse_redis.py
 COPY --chown=nanobot:nanobot core_extensions/affect.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/affect.py
+COPY --chown=nanobot:nanobot core_extensions/context.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/context.py
 COPY --chown=nanobot:nanobot core_extensions/key_tier.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/providers/key_tier.py
 COPY --chown=nanobot:nanobot core_extensions/telegram_manifest.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/channels/telegram/manifest.py
 COPY --chown=nanobot:nanobot core_extensions/telegram_runtime.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/channels/telegram/runtime.py

@@ -129,32 +129,74 @@ def _read_json(path: Path, default: Any) -> Any:
     return default
 
 
+SUBMITTED_JSON = WORKSPACE / "income" / "submitted_bounties.json"
+
+
+def _record_submitted_bounty(rec: dict[str, Any]) -> None:
+    """Append or update an immutable submitted-bounty entry so radars/stagers never duplicate it."""
+    entries = _read_json(SUBMITTED_JSON, [])
+    if not isinstance(entries, list):
+        entries = []
+    bid = str(rec.get("id") or "")
+    entry = {
+        "id": bid,
+        "repo": rec.get("repo"),
+        "issue_number": rec.get("issue_number"),
+        "title": rec.get("title"),
+        "usd": rec.get("usd"),
+        "status": rec.get("status"),
+        "pr_url": rec.get("pr_url", ""),
+        "submitted_at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
+    }
+    updated = False
+    for i, item in enumerate(entries):
+        if isinstance(item, dict) and item.get("id") == bid:
+            entries[i] = entry
+            updated = True
+            break
+    if not updated:
+        entries.append(entry)
+    SUBMITTED_JSON.parent.mkdir(parents=True, exist_ok=True)
+    SUBMITTED_JSON.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def cmd_status() -> int:
     code_bounties = _read_json(CODE_JSON, [])
     bug_leads = _read_json(BUG_JSON, [])
+    submitted_list = _read_json(SUBMITTED_JSON, [])
+    submitted_ids = {str(x.get("id")) for x in submitted_list if isinstance(x, dict) and x.get("id")}
     STAGED_DIR.mkdir(parents=True, exist_ok=True)
     staged_files = sorted(STAGED_DIR.glob("*.json"))
     staged_recs = [_read_json(f, {}) for f in staged_files]
+    for r in staged_recs:
+        if r.get("status") in ("SUBMITTED_PR", "APPROVED_EXPORTED") and r.get("id"):
+            submitted_ids.add(str(r["id"]))
     ready_approve = [r for r in staged_recs if r.get("status") in ("PATCH_PACKAGED", "POC_PACKAGED")]
     in_work = [r for r in staged_recs if r.get("status") == "STAGED_FOR_PATCH"]
+    fresh_bounties = [b for b in code_bounties if isinstance(b, dict) and str(b.get("id") or "") not in submitted_ids]
 
-    total_usd = sum(int(x.get("usd") or 0) for x in code_bounties if isinstance(x, dict))
+    total_usd = sum(int(x.get("usd") or 0) for x in fresh_bounties)
     gh_ready = "🟢 GITHUB_TOKEN READY (1-click PR)" if _gh_token() else "🟡 PATCH-EXPORT MODE (добавь GITHUB_TOKEN в .secrets.env для авто-PR)"
 
     print("🏴‍☠️ **[NIGHT HARVESTER | DUAL BOUNTY ENGINE STATUS]**")
-    print(f"• **Контур 1 (Paid Code Bounties)**: `{len(code_bounties)}` задач в радаре (пул наград: **`${total_usd}`**)")
+    print(f"• **Контур 1 (Fresh Paid Code Bounties)**: `{len(fresh_bounties)}` свежих задач в радаре (пул наград: **`${total_usd}`**)")
     print(f"• **Контур 2 (OSS Bug-Bounty Sinks)**: `{len(bug_leads)}` высокоприоритетных стоков в базе")
-    print(f"• **В песочнице на разборе**: `{len(in_work)}` | **Ждут твоего `/bounty approve`**: `{len(ready_approve)}`")
+    print(f"• **Уже сдано PR**: `{len(submitted_ids)}` | **В работе**: `{len(in_work)}` | **Ждут `/bounty approve`**: `{len(ready_approve)}`")
     print(f"• **GitHub PR транспорт**: {gh_ready}")
+
+    if submitted_list:
+        print("\n✅ **Уже сданные баунти (НЕ брать повторно):**")
+        for s in submitted_list[-5:]:
+            print(f"  - `{s.get('id')}` (`${s.get('usd', '?')}`) -> {s.get('pr_url') or s.get('status')}")
 
     if ready_approve:
         print("\n📦 **Готовы к подтверждению (`/bounty approve <id>`):**")
         for r in ready_approve:
             print(f"  - `{r.get('id')}`: **{r.get('title', r.get('rule', '?'))[:75]}** (`${r.get('usd', 'bounty')}`)")
 
-    if code_bounties[:3]:
+    if fresh_bounties[:3]:
         print("\n💰 **Топ-3 свежих код-баунти (`/bounty code`):**")
-        for idx, b in enumerate(code_bounties[:3], 1):
+        for idx, b in enumerate(fresh_bounties[:3], 1):
             print(f"  {idx}. **`${b['usd']}`** [{b['repo']}#{b['issue_number']}] ({b['language']}) — {b['title'][:65]}")
     return 0
 
@@ -171,9 +213,10 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
         print(f"❌ Staged задача `{bounty_id}` не найдена в `{STAGED_DIR}`.")
         return 1
     rec = _read_json(rec_path, {})
-    sbox = Path(rec.get("sandbox_path", ""))
+    sbox_raw = str(rec.get("sandbox_path") or "").strip()
+    sbox = Path(sbox_raw) if sbox_raw else None
     diff_txt = ""
-    if sbox.is_dir():
+    if sbox is not None and sbox.is_dir():
         subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "add", "-N", "."], check=False)
         diff_res = subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "diff"], capture_output=True, text=True, check=True)
         diff_txt = diff_res.stdout.strip()
@@ -210,7 +253,7 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
                 if not ok_diff:
                     print(f"⛔ [TRUST BOUNDARY BLOCK] Rejected untrusted diff from worker: {reason}")
                     return 1
-                if sbox.is_dir():
+                if sbox is not None and sbox.is_dir():
                     chk = subprocess.run(
                         ["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "apply", "--check", "-"],
                         input=candidate_diff + "\n",
@@ -294,6 +337,7 @@ def cmd_approve(bounty_id: str) -> int:
                 pass
         rec["status"] = "APPROVED_EXPORTED"
         rec_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+        _record_submitted_bounty(rec)
         print(
             f"✅ Патч `{bounty_id}` подтверждён и выгружен в Telegram (`{patch_path.name}`).\n"
             "💡 *(Если добавишь `GITHUB_TOKEN=ghp_...` в `.secrets.env`, `/bounty approve` будет сам форкать репо, пушить ветку и открывать PR на GitHub в 1 клик!)*"
@@ -301,69 +345,102 @@ def cmd_approve(bounty_id: str) -> int:
         return 0
 
     # Automated Fork + Branch Push + Draft/Ready PR via GitHub API when GITHUB_TOKEN is configured!
-    sbox = Path(rec.get("sandbox_path", ""))
-    if not sbox.is_dir():
-        print("❌ Песочница уже очищена; пересоздай через `/bounty stage`.")
-        return 1
+    sbox = Path(rec.get("sandbox_path", "")) if rec.get("sandbox_path") else None
+    ephemeral_sbox: Path | None = None
+    if sbox is None or not sbox.is_dir():
+        # Heavy worker-only repo: hydrate lightweight blobless clone just to apply validated patch & push branch
+        if not patch_path.is_file() or not rec.get("clone_url"):
+            print("❌ Песочница и .patch не найдены; сначала прогони `/bounty package <id>`.")
+            return 1
+        patch_txt = patch_path.read_text(encoding="utf-8")
+        ok_diff, reason = _validate_safe_unified_diff(patch_txt)
+        if not ok_diff:
+            print(f"⛔ [TRUST BOUNDARY BLOCK] Stored patch failed validation: {reason}")
+            return 1
+        ephemeral_sbox = Path(f"/tmp/night_bounty_push_{bounty_id}")
+        shutil.rmtree(ephemeral_sbox, ignore_errors=True)
+        subprocess.run(
+            ["git", *_SAFE_GIT_FLAGS, "clone", "--depth", "1", "--single-branch", rec["clone_url"], str(ephemeral_sbox)],
+            check=True,
+            timeout=120,
+        )
+        subprocess.run(
+            ["git", *_SAFE_GIT_FLAGS, "-C", str(ephemeral_sbox), "apply", "--check", "-"],
+            input=patch_txt,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["git", *_SAFE_GIT_FLAGS, "-C", str(ephemeral_sbox), "apply", "-"],
+            input=patch_txt,
+            text=True,
+            check=True,
+        )
+        sbox = ephemeral_sbox
 
-    repo_slug = rec["repo"]
-    headers = {
-        "Authorization": f"Bearer {tok}",
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "Nanobot-NightHarvester/1.0",
-        "Content-Type": "application/json",
-    }
-    # 1. Create fork
-    req_fork = urllib.request.Request(
-        f"https://api.github.com/repos/{repo_slug}/forks",
-        data=b"{}",
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req_fork, timeout=20) as resp:
-        fork_data = json.loads(resp.read().decode("utf-8"))
-    import base64
-    fork_owner = fork_data["owner"]["login"]
-    fork_clone = f"https://github.com/{fork_owner}/{fork_data['name']}.git"
-    default_branch = fork_data.get("default_branch", "main")
-    branch_name = f"fix-issue-{rec['issue_number']}"
-    basic_b64 = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
-    git_env = {
-        **os.environ,
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
-        "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic_b64}",
-    }
+    try:
+        repo_slug = rec["repo"]
+        headers = {
+            "Authorization": f"Bearer {tok}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Nanobot-NightHarvester/1.0",
+            "Content-Type": "application/json",
+        }
+        # 1. Create fork
+        req_fork = urllib.request.Request(
+            f"https://api.github.com/repos/{repo_slug}/forks",
+            data=b"{}",
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req_fork, timeout=20) as resp:
+            fork_data = json.loads(resp.read().decode("utf-8"))
+        import base64
+        fork_owner = fork_data["owner"]["login"]
+        fork_clone = f"https://github.com/{fork_owner}/{fork_data['name']}.git"
+        default_branch = fork_data.get("default_branch", "main")
+        branch_name = f"fix-issue-{rec['issue_number']}"
+        basic_b64 = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+        git_env = {
+            **os.environ,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic_b64}",
+        }
 
-    time.sleep(3)
-    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "checkout", "-B", branch_name], check=True)
-    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.name", os.environ.get("GIT_AUTHOR_NAME", "BastionLab Operator")], check=True)
-    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.email", os.environ.get("GIT_AUTHOR_EMAIL", "operator@example.com")], check=True)
-    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "add", "-A"], check=True)
-    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "commit", "-m", rec.get("summary") or f"fix: resolve #{rec['issue_number']}"], check=True)
-    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "push", "--force", fork_clone, f"{branch_name}:{branch_name}"], env=git_env, check=True, timeout=45)
+        time.sleep(3)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "checkout", "-B", branch_name], check=True)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.name", os.environ.get("GIT_AUTHOR_NAME", "BastionLab Operator")], check=True)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.email", os.environ.get("GIT_AUTHOR_EMAIL", "operator@example.com")], check=True)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "add", "-A"], check=True)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "commit", "-m", rec.get("summary") or f"fix: resolve #{rec['issue_number']}"], check=True)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "push", "--force", fork_clone, f"{branch_name}:{branch_name}"], env=git_env, check=True, timeout=45)
 
-    pr_payload = json.dumps({
-        "title": rec.get("summary") or f"fix: resolve #{rec['issue_number']}",
-        "head": f"{fork_owner}:{branch_name}",
-        "base": default_branch,
-        "body": f"Resolves #{rec['issue_number']}\n\n/claim #{rec['issue_number']}",
-    }).encode("utf-8")
-    req_pr = urllib.request.Request(
-        f"https://api.github.com/repos/{repo_slug}/pulls",
-        data=pr_payload,
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req_pr, timeout=20) as resp:
-        pr_res = json.loads(resp.read().decode("utf-8"))
+        pr_payload = json.dumps({
+            "title": rec.get("summary") or f"fix: resolve #{rec['issue_number']}",
+            "head": f"{fork_owner}:{branch_name}",
+            "base": default_branch,
+            "body": f"Resolves #{rec['issue_number']}\n\n/claim #{rec['issue_number']}",
+        }).encode("utf-8")
+        req_pr = urllib.request.Request(
+            f"https://api.github.com/repos/{repo_slug}/pulls",
+            data=pr_payload,
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req_pr, timeout=20) as resp:
+            pr_res = json.loads(resp.read().decode("utf-8"))
 
-    rec["status"] = "SUBMITTED_PR"
-    rec["pr_url"] = pr_res.get("html_url")
-    rec_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"🚀 **[PR ОТКРЫТ НА GITHUB | `${rec.get('usd')}`]** -> {pr_res.get('html_url')}")
-    return 0
+        rec["status"] = "SUBMITTED_PR"
+        rec["pr_url"] = pr_res.get("html_url")
+        rec_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+        _record_submitted_bounty(rec)
+        print(f"🚀 **[PR ОТКРЫТ НА GITHUB | `${rec.get('usd')}`]** -> {pr_res.get('html_url')}")
+        return 0
+    finally:
+        if ephemeral_sbox is not None:
+            shutil.rmtree(ephemeral_sbox, ignore_errors=True)
 
 
 def cmd_cancel(bounty_id: str) -> int:

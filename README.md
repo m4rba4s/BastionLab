@@ -8,7 +8,7 @@
 [![Self-Tests](https://img.shields.io/badge/Self--Tests-49%2F49%20PASS-059669?style=flat-square)](#measured-verification--stress-benchmarks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-eab308?style=flat-square)](LICENSE)
 
-> **BastionLab** is an experimental, self-hosted multi-container laboratory for **autonomous security research, systems engineering (Rust, C/C++, Go, eBPF, RE/Z3), bug-bounty workflows, and cross-domain R&D synthesis** — combining container isolation, kernel-level egress filtering, adversarial Sidecar-to-Core RPC trust boundaries, single-owner Telegram ingress/egress lockdown, an experimental Redis-backed affective controller, and reproducible zero-token security tooling.
+> **BastionLab** is an experimental, self-hosted multi-container laboratory for **autonomous security research, systems engineering (Rust, C/C++, Go, eBPF, RE/Z3), bug-bounty workflows, and cross-domain R&D synthesis** — combining container isolation, kernel-level egress filtering, adversarial Sidecar-to-Core RPC trust boundaries, single-owner Telegram ingress/egress lockdown, anti-amnesia deterministic operational state injection, an experimental Redis-backed affective controller, and reproducible zero-token security tooling.
 
 ---
 
@@ -32,7 +32,7 @@ flowchart LR
 
 ## Key Components
 
-### 1. Cognitive & Affective Engine (`Synapse-Redis` + Affect PID)
+### 1. Cognitive & Affective Engine (`Synapse-Redis` + Affect PID + Live Ground Truth)
 Rather than treating agent state as decorative prompt text, BastionLab models 4 continuous-time control variables (`boredom`, `excitement`, `anger`, `happiness` $\in [0, 1]$) atomically inside Redis via Lua exponential decay:
 
 $$E_i(t) = \operatorname{clamp}_{[0, 1]}\!\left(E_i(t_0)\,e^{-\lambda_i \Delta t} + \Delta I_i\right)$$
@@ -42,6 +42,7 @@ Discrete turn-delta signature tracking prevents sliding-window integral windup, 
 - **`Excitement >= 0.68` (`EXCITEMENT_FLOW`)**: Elevates reasoning effort on the default model tier without escalating to expensive flagship models.
 - **`Boredom >= 0.60` (`SERENDIPITY_MODE`)**: Triggers a zero-token background associative scan.
 - **Behavioral Adaptation (`ZINCRBY synapse:behavioral:tools`)**: Tracks tool success weights across sessions.
+- **Deterministic Anti-Amnesia State (`core_extensions/context.py`)**: Injects a `< 1 ms`, zero-token `[LIVE OPERATIONAL GROUND TRUTH]` snapshot on every turn directly from disk (submitted PR ledger, active builder sandboxes, fresh radar leads, ATS count) — preventing post-compaction hallucinations even across session resets or isolated background cron runs.
 - **0.8 µs Graceful Fallback**: If `synapse-redis` is unreachable, [`synapse_redis.py`](core_extensions/synapse_redis.py) trips a 5-second negative circuit breaker and degrades transparently to pure-Python local decay ($\Delta_{\max} = 0.000000$ parity).
 
 ### 2. 3-Tier Token-Gated Insight & Serendipity Funnel (`skills/synapse-insight`)
@@ -51,6 +52,7 @@ Discrete turn-delta signature tracking prevents sliding-window integral windup, 
 
 ### 3. Isolated Fedora 44 Polyglot Builder (`bounty_worker/` + `/worker`)
 - Native **Fedora 44** build environment (`rustc/cargo`, `clang/lld`, `gcc`, `cmake/ninja`, `go`, `python3/pytest`, `nodejs/npm`, `ripgrep`) running all build/test jobs under unprivileged `builder` (`uid=1000`, `CapEff=0`, `read_only: true` rootfs, `RLIMIT_FSIZE=256MB`, `RLIMIT_CORE=0`, `killpg` timeout reaping).
+- **Worker-First Heavy Repo Staging**: `/bounty stage` clones heavy monorepos (`> 100 MB`) directly into `bounty-builder-sandbox` (`worker_only` mode) instead of hitting Core's `/tmp` size cap, while enforcing an immutable `submitted_bounties.json` anti-duplicate ledger.
 - **Container-NetNS `nftables` Egress Firewall**: Drops outbound traffic from `uid=1000` to RFC1918 LAN, Docker bridge/host gateways, Tailscale CGNAT (`100.64.0.0/10`), and local `workerd` RPC (`127.0.0.0/8:18798`), while allowing public package registries and unit-test loopback servers.
 - **TOCTOU Symlink Defense**: Rejects symlink path components and opens RPC file I/O strictly with `O_NOFOLLOW` + `S_ISREG`.
 
@@ -60,7 +62,7 @@ Discrete turn-delta signature tracking prevents sliding-window integral windup, 
 ### 5. Zero-Token Security & RE Tooling (`skills/`)
 - **`ast-hunter`**: Multi-language Tree-sitter 0-day AST pattern hunter (C/C++/Rust/Python/Go/JS).
 - **`elf-reverser`**: Keystone assembler, Capstone disassembler, Unicorn CPU emulator, Z3 BitVec64 MBA deobfuscator, and C++20 entropy accelerator (`jenny_accel.cpp`).
-- **`night-bounty`**: GitHub/Algora paid code-bounty radar (with anti-scam & `build.rs`/`setup.py` backdoor screening) + Huntr/OSS remote sink scanner, synced over validated diff RPC to `bounty-builder-sandbox`.
+- **`night-bounty`**: GitHub/Algora paid code-bounty radar (with anti-scam, immutable `submitted_bounties.json` anti-duplicate lock & `build.rs`/`setup.py` backdoor screening) + Huntr/OSS remote sink scanner, synced Worker-First over validated diff RPC to `bounty-builder-sandbox`.
 - **`bounty-recon`**: Passive attack-surface & subdomain takeover reconnaissance.
 - **Billing & Key Resilience (`key_tier.py`)**: Hot-swappable `Free Tier <-> Paid Tier` API key switcher with automatic `HTTP 402` failover (`402 Auto-Shield`) and exception secret redaction.
 

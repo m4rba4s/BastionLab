@@ -160,7 +160,10 @@ def send_telegram_photo_smart(file_path: str, caption: str = "", max_slices: int
     try:
         from PIL import Image, ImageStat
 
+        Image.MAX_IMAGE_PIXELS = 40_000_000
         with Image.open(file_path) as im:
+            if im.width * im.height > 40_000_000:
+                raise ValueError(f"Image exceeds 40MP decompression safety cap ({im.width}x{im.height})")
             img = im.convert("RGB")
 
         if img.width > 1440:
@@ -213,8 +216,10 @@ def send_telegram_photo_smart(file_path: str, caption: str = "", max_slices: int
                     pass
         elif len(blobs) >= 2:
             return send_telegram_media_group(blobs, caption=caption)
-    except Exception:
-        pass
+    except Exception as exc:
+        msg = f"{type(exc).__name__}: {exc}".lower()
+        if "decompression" in msg or "40mp" in msg or "pixel" in msg:
+            raise
 
     try:
         return send_telegram_file(file_path, caption=caption, as_photo=True)

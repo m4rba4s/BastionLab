@@ -102,6 +102,10 @@ class SynapseRedisClient:
     """Thread-safe, sub-millisecond pure-Python RESP2 client with circuit-breaker & pipelining."""
 
     _CIRCUIT_COOLDOWN_S = 5.0
+    _MAX_LINE_BYTES = 65_536
+    _MAX_BULK_BYTES = 4 * 1024 * 1024
+    _MAX_ARRAY_LEN = 4096
+    _MAX_RESP_DEPTH = 16
 
     def __init__(
         self,
@@ -173,10 +177,14 @@ class SynapseRedisClient:
             buf.extend(chunk)
         return bytes(buf)
 
-    def _read_reply(self) -> Any:
-        line = self._reader.readline()
-        if not line or not line.endswith(b"\r\n"):
-            raise ConnectionError("EOF or malformed line from Redis")
+    def _read_reply(self, _depth: int = 0) -> Any:
+        if _depth > self._MAX_RESP_DEPTH:
+            self.close()
+            raise SynapseRedisError(f"RESP2 nesting depth exceeded ({self._MAX_RESP_DEPTH})")
+        line = self._reader.readline(self._MAX_LINE_BYTES + 1)
+        if not line or len(line) > self._MAX_LINE_BYTES or not line.endswith(b"\r\n"):
+            self.close()
+            raise ConnectionError("EOF, oversized line, or malformed RESP line from Redis")
         prefix = line[:1]
         payload = line[1:-2]
         if prefix == b"+":
@@ -189,16 +197,23 @@ class SynapseRedisClient:
             length = int(payload)
             if length < 0:
                 return None
+            if length > self._MAX_BULK_BYTES:
+                self.close()
+                raise SynapseRedisError(f"RESP2 bulk reply exceeds safety limit ({length} > {self._MAX_BULK_BYTES})")
             data = self._read_exact(length)
             crlf = self._read_exact(2)
             if crlf != b"\r\n":
+                self.close()
                 raise ConnectionError("Missing CRLF terminator on bulk reply")
             return data.decode("utf-8", "replace")
         if prefix == b"*":
             count = int(payload)
             if count < 0:
                 return None
-            return [self._read_reply() for _ in range(count)]
+            if count > self._MAX_ARRAY_LEN:
+                self.close()
+                raise SynapseRedisError(f"RESP2 array reply exceeds safety limit ({count} > {self._MAX_ARRAY_LEN})")
+            return [self._read_reply(_depth + 1) for _ in range(count)]
         self.close()
         raise SynapseRedisError(f"Unexpected RESP prefix: {prefix!r}")
 

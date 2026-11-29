@@ -5,10 +5,10 @@
 [![Architecture](https://img.shields.io/badge/Architecture-4--Container%20Isolated%20Stack-0f172a?style=flat-square)](#architecture)
 [![Sandbox](https://img.shields.io/badge/Sandbox-nftables%20%2B%20RO%20RootFS%20%2B%20SELinux%20:Z-16a34a?style=flat-square)](#security--trust-boundaries)
 [![Cognitive Bus](https://img.shields.io/badge/Cognitive%20Bus-Redis%20Lua%20%2B%20NetworkX%20ABC-2563eb?style=flat-square)](#1-cognitive--affective-engine-synapse-redis--affect-pid)
-[![Self-Tests](https://img.shields.io/badge/Self--Tests-31%2F31%20PASS-059669?style=flat-square)](#measured-verification--stress-benchmarks)
+[![Self-Tests](https://img.shields.io/badge/Self--Tests-38%2F38%20PASS-059669?style=flat-square)](#measured-verification--stress-benchmarks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-eab308?style=flat-square)](LICENSE)
 
-> **BastionLab** is an experimental, self-hosted multi-container laboratory for **autonomous security research, systems engineering (Rust, C/C++, Go, eBPF, RE/Z3), bug-bounty workflows, and cross-domain R&D synthesis** — combining container isolation, kernel-level egress filtering, an experimental Redis-backed affective controller, and reproducible zero-token security tooling.
+> **BastionLab** is an experimental, self-hosted multi-container laboratory for **autonomous security research, systems engineering (Rust, C/C++, Go, eBPF, RE/Z3), bug-bounty workflows, and cross-domain R&D synthesis** — combining container isolation, kernel-level egress filtering, adversarial Sidecar-to-Core RPC trust boundaries, an experimental Redis-backed affective controller, and reproducible zero-token security tooling.
 
 ---
 
@@ -55,12 +55,12 @@ Discrete turn-delta signature tracking prevents sliding-window integral windup, 
 - **TOCTOU Symlink Defense**: Rejects symlink path components and opens RPC file I/O strictly with `O_NOFOLLOW` + `S_ISREG`.
 
 ### 4. Anti-Detect Browser Sandbox (`browser_sandbox/` + `/browse`)
-- Isolated **Patchright + Xvfb** sidecar (`~47 MB` hibernated RSS) with post-connect `response.server_addr()` DNS-rebinding checks, WebRTC UDP leak mitigation, hidden prompt-injection DOM stripping, smart Pillow tall-screenshot photo-album slicing (`send_tg_file.py`), and mandatory **Two-Phase Human Approval** before submitting external forms.
+- Isolated **Patchright + Xvfb** sidecar (`~47 MB` hibernated RSS) with post-connect `response.server_addr()` DNS-rebinding checks, WebRTC UDP leak mitigation, hidden prompt-injection DOM stripping, smart Pillow tall-screenshot photo-album slicing (`send_tg_file.py` with `40 MP` decompression-bomb fail-closed guard), and mandatory **Two-Phase Human Approval** before submitting external forms.
 
 ### 5. Zero-Token Security & RE Tooling (`skills/`)
 - **`ast-hunter`**: Multi-language Tree-sitter 0-day AST pattern hunter (C/C++/Rust/Python/Go/JS).
 - **`elf-reverser`**: Keystone assembler, Capstone disassembler, Unicorn CPU emulator, Z3 BitVec64 MBA deobfuscator, and C++20 entropy accelerator (`jenny_accel.cpp`).
-- **`night-bounty`**: GitHub/Algora paid code-bounty radar (with anti-scam & `build.rs`/`setup.py` backdoor screening) + Huntr/OSS remote sink scanner, synced over RPC to `bounty-builder-sandbox`.
+- **`night-bounty`**: GitHub/Algora paid code-bounty radar (with anti-scam & `build.rs`/`setup.py` backdoor screening) + Huntr/OSS remote sink scanner, synced over validated diff RPC to `bounty-builder-sandbox`.
 - **`bounty-recon`**: Passive attack-surface & subdomain takeover reconnaissance.
 - **Billing & Key Resilience (`key_tier.py`)**: Hot-swappable `Free Tier <-> Paid Tier` API key switcher with automatic `HTTP 402` failover (`402 Auto-Shield`) and exception secret redaction.
 
@@ -68,23 +68,24 @@ Discrete turn-delta signature tracking prevents sliding-window integral windup, 
 
 ## Security & Trust Boundaries
 
-See [`SECURITY.md`](SECURITY.md) for the full containment architecture **and explicit residual trust boundaries** (shared Linux kernel, Docker daemon trust, core compromise blast radius, and upstream image supply chain).
+See [`SECURITY.md`](SECURITY.md) for the full containment architecture, **Sidecar-to-Core RPC hardening (`V1`–`V6`)**, and explicit residual trust boundaries (shared Linux kernel, Docker daemon trust, core compromise blast radius, and upstream image supply chain).
 
 ---
 
 ## Measured Verification & Stress Benchmarks
 
-Self-tested with automated zero-token suites in [`tests/`](tests/):
+Self-tested with 3 automated zero-token suites in [`tests/`](tests/):
 
 | Contour | Verification Test | Measured Result | Status |
 | :--- | :--- | :--- | :---: |
+| **`SIDECAR-TO-CORE`** | Adversarial mock compromised sidecars (`tests/trust_boundary_suite.py`): 9 malicious `git apply` diffs (symlinks/hooks/C-quoted octal `"\056git"`/traversal/binary), tag breakouts, 3MB/13MB OOM floods, malicious RESP2 frames (`$99M`/`*99K`/depth-25/70KB line), fake PNG + 81MP decompression bomb, `bounty_id` traversal | **7/7** attack classes blocked fail-closed in **`1.82 s`** (`0` escapes, `0` OOM) | PASS |
 | **`SEC-REDIS`** | `NOAUTH` / `WRONGPASS` + `read_only` rootfs + `11/11` disabled admin cmds (`CONFIG`/`FLUSHALL`/`MODULE`/`SHUTDOWN`) | 100% blocked | PASS |
-| **`CHAOS-BREAKER`** | 100 consecutive calls during Redis outage + Lua vs Python $e^{-\lambda t}$ parity | **`0.081 ms`** total (**`0.8 µs/call`**), $\Delta_{\max} = 0.000000$ | PASS |
-| **`STRESS-REDIS`** | 16 threads $\times$ 25 cycles (`800+` ops + 10KB UTF-8) + `pipeline(30)` benchmark | `0` errors, `p50 = 0.77 ms`, **`9.6x`** pipeline speedup (`0.09 ms`) | PASS |
+| **`CHAOS-BREAKER`** | 100 consecutive calls during Redis outage + Lua vs Python $e^{-\lambda t}$ parity | **`0.082 ms`** total (**`0.8 µs/call`**), $\Delta_{\max} = 0.000000$ | PASS |
+| **`STRESS-REDIS`** | 16 threads $\times$ 25 cycles (`800+` ops + 10KB UTF-8) + `pipeline(30)` benchmark | `0` errors, `p50 = 0.77–1.39 ms`, **`7.9–9.6x`** pipeline speedup | PASS |
 | **`AFFECT-PID`** | `4x` unchanged history anti-windup -> `3` tool errors (`ANGER_PIVOT`) -> clean recovery | `0.0000` windup, `25 -> 10 -> 25` iterations | PASS |
 | **`WORKER-EGRESS`** | Live `uid=1000` socket probes against Host-GW, LAN, Tailscale & Loopback `:18798` + public HTTPS test | All internal targets **DROPPED**, `CapEff = 0`, public HTTPS `200 OK` | PASS |
 | **`WORKER-CHAOS`** | Symlink escapes (`O_NOFOLLOW`), 300MB disk bomb (`RLIMIT_FSIZE`), hung process group (`killpg`) | Symlinks `HTTP 400`, disk bomb killed at `256 MB` (`exit=153`), `0` zombies | PASS |
-| **`WORKER-STRESS`** | 4 concurrent parallel builds (`Rust 1.100` + `Clang++ 22` + `Go 1.26` + `Pytest 3.14` + `Node 22`) | All 4 passed in **`479 ms`** wall-time; graceful `SIGTERM` restart **`1.14 s`** | PASS |
+| **`WORKER-STRESS`** | 4 concurrent parallel builds (`Rust 1.100` + `Clang++ 22` + `Go 1.26` + `Pytest 3.14` + `Node 22`) | All 4 passed in **`450 ms`** wall-time; graceful `SIGTERM` restart **`1.14 s`** | PASS |
 
 ---
 
@@ -102,7 +103,10 @@ cp .env.example .env && chmod 600 .env
 #    build all containers (overlaying core_extensions/), and wire IPC bridges
 ./scripts/bootstrap.sh
 
-# 3. Run the generic credential release audit before pushing any changes
+# 3. Run the adversarial Sidecar-to-Core trust-boundary test suite (0 LLM tokens)
+python3 tests/trust_boundary_suite.py
+
+# 4. Run the generic credential release audit before pushing any changes
 python3 scripts/audit_release.py
 ```
 

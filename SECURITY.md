@@ -27,10 +27,21 @@ BastionLab is designed around **defense-in-depth containment** under the assumpt
    - `skills/night-bounty/scripts/bounty_ctl.py` passes GitHub auth via `GIT_CONFIG_*` environment variables (avoiding `/proc/cmdline` and traceback leakage).
    - `scripts/audit_release.py` provides a fail-closed pre-push credential scanner.
 
+6. **Sidecar-to-Core RPC Trust-Boundary Hardening (`V1`–`V6`)**
+   Assuming any sidecar (`bounty-builder-sandbox`, `aegis-browser`, or `synapse-redis`) is compromised and actively attempts to pivot into Core (`nanobot`):
+   - **V1 (`git apply` / Symlink / Git-Hook Injection)**: `skills/night-bounty/scripts/bounty_ctl.py` validates every sidecar-returned unified diff (`_validate_safe_unified_diff`: 512 KB cap, rejecting NUL bytes, binary patches, symlink/gitlink modes `120*`/`160*`, Git C-quoted octal path escapes `"b/.git/..."`, `..`, absolute paths, and `.git`/`.gitmodules` targets) and executes `git -c core.symlinks=false -c core.hooksPath=/dev/null apply --check -` before applying.
+   - **V2 (Prompt-Injection Tag Breakout)**: Both `worker_ctl.py` and `browser_ctl.py` wrap untrusted sidecar outputs in `<untrusted_*>` delimiters and escape case-insensitive closing-tag breakout attempts (`</untrusted_*`) plus control/angle characters in URLs.
+   - **V3 (Sidecar OOM Response Flood)**: All sidecar HTTP clients enforce bounded streaming reads (`2 MB` JSON cap in `worker_ctl.py` and `browser_ctl.py`; `12 MB` binary screenshot cap; `512 KB + 64 KB` cap in `bounty_ctl.py`), aborting with `HTTP 502` instead of exhausting Core's `2 GiB` memory limit.
+   - **V4 (Malicious RESP2 Framing)**: `core_extensions/synapse_redis.py` caps RESP2 header lines (`64 KB`), bulk strings (`4 MB`), array lengths (`4096`), and nesting depth (`16`), immediately closing the socket and raising `SynapseRedisError` on frame abuse.
+   - **V5 (Malicious Browser Artifacts & PNG Decompression Bombs)**: `browser_ctl.py` validates `app_id`, `https?://` stage URLs, `screenshot_name` (no `..`/traversal), and strict `PNG
+
+` magic bytes. `send_tg_file.py` enforces `PIL.Image.MAX_IMAGE_PIXELS = 40_000_000` and fails closed on decompression bombs without uploading them.
+   - **V6 (`bounty_id` Path Traversal)**: `bounty_ctl.py` enforces `^[A-Za-z0-9._-]{1,96}$` (no `..`) plus resolved `STAGED_DIR` containment checks in `cmd_package`, `cmd_approve`, and `cmd_cancel`.
+
 ## Explicit Scope & Residual Trust Boundaries (What This Does NOT Guarantee)
 
 To keep security claims realistic and verifiable, BastionLab explicitly recognizes the following residual trust boundaries:
 - **Shared Linux Kernel & Docker Daemon**: Containers share the host Linux kernel (not hardware microVMs like Firecracker/Kata). A Linux kernel 0-day or container-runtime escape remains outside standard Docker isolation.
 - **Core (`nanobot`) Compromise**: If an attacker gains arbitrary code execution directly inside the `nanobot` core container (e.g., via unmitigated prompt injection into an unrestricted tool), they hold the sidecar IPC tokens in `data/workspace/.*_token`. Hardening tool policies and human approval gates remains mandatory.
 - **Supply Chain**: Upstream container base images (`python:3.12-slim`, `fedora:44`, `redis:7.4-alpine`) and `pip`/`dnf` packages are trusted unless pinned by digest in downstream deployments.
-- **RPC Abuse & Side-Channel Bounds**: Independent adversarial review of RPC parsers, resource exhaustion paths, and cross-boundary data flows is actively welcomed.
+- **Prompt Injection Completeness**: Delimiter wrapping (`<untrusted_*>`) with tag-breakout escaping raises the bar against indirect prompt injection, but deterministic tool gating (Two-Phase Approval + isolated sidecars) remains the primary enforcement boundary.

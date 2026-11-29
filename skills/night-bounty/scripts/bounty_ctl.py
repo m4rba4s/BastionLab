@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,12 +28,85 @@ BUG_JSON = WORKSPACE / "income" / "bug_bounty_leads.json"
 STAGED_DIR = WORKSPACE / "income" / "bounty_staged"
 SEND_TG_SCRIPT = WORKSPACE / "skills" / "host-ops" / "scripts" / "send_tg_file.py"
 
+_BOUNTY_ID_RX = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
+_MAX_WORKER_DIFF_BYTES = 512 * 1024
+_FORBIDDEN_MODE_RX = re.compile(r"^(?:new file mode|old mode|new mode|deleted file mode)\s+(?:120|160)\d{3}\b")
+_DIFF_HEADER_PATH_RX = re.compile(r"^(?:diff --git\s+(.*)|(?:---|\+\+\+)\s+(.*)|(?:rename|copy)\s+(?:from|to)\s+(.*))$")
+_SAFE_GIT_FLAGS = ("-c", "core.symlinks=false", "-c", "core.hooksPath=/dev/null")
+
 if str(SEND_TG_SCRIPT.parent) not in sys.path:
     sys.path.insert(0, str(SEND_TG_SCRIPT.parent))
 try:
     from send_tg_file import send_telegram_file
 except Exception:
     send_telegram_file = None
+
+
+def _validate_bounty_id(bounty_id: str) -> tuple[bool, str]:
+    """Fail-closed validation against path traversal in STAGED_DIR (Trust Boundary V6)."""
+    bid = (bounty_id or "").strip()
+    if not bid or ".." in bid or "/" in bid or "\\" in bid or not _BOUNTY_ID_RX.fullmatch(bid):
+        return False, f"Invalid bounty_id `{bounty_id}` (must match ^[A-Za-z0-9._-]{{1,96}}$ without '..')"
+    base = STAGED_DIR.resolve()
+    cand = (STAGED_DIR / f"{bid}.json").resolve()
+    try:
+        cand.relative_to(base)
+    except ValueError:
+        return False, f"Path escape detected for bounty_id `{bounty_id}`"
+    return True, bid
+
+
+def _is_unsafe_patch_path(raw_path: str) -> bool:
+    """Reject absolute paths, C-quoted octal escapes, traversal, NUL/control chars, and .git metadata targets."""
+    token = raw_path.strip()
+    if not token or token == "/dev/null":
+        return False
+    # Block Git C-quoted paths ("b/\056git/...") and backslash escapes unconditionally
+    if '"' in token or "\\" in token or "\x00" in token:
+        return True
+    if token.startswith(("a/", "b/")):
+        token = token[2:]
+    if token.startswith("/"):
+        return True
+    if any(ord(ch) < 32 for ch in token):
+        return True
+    parts = [p for p in token.split("/") if p]
+    for part in parts:
+        low = part.lower()
+        if part == ".." or low in (".git", ".gitmodules"):
+            return True
+    return False
+
+
+def _validate_safe_unified_diff(diff_txt: str) -> tuple[bool, str]:
+    """Strictly validate an untrusted unified diff from an isolated sidecar before git apply (Trust Boundary V1)."""
+    raw_bytes = diff_txt.encode("utf-8", errors="replace")
+    if len(raw_bytes) > _MAX_WORKER_DIFF_BYTES:
+        return False, f"Worker diff exceeds hard cap ({len(raw_bytes)} > {_MAX_WORKER_DIFF_BYTES} bytes)"
+    if "\x00" in diff_txt:
+        return False, "Diff contains NUL byte"
+    for line in diff_txt.splitlines():
+        if line == "GIT binary patch" or line.startswith("Binary files "):
+            return False, "Binary patches from untrusted sidecar are forbidden"
+        if _FORBIDDEN_MODE_RX.match(line):
+            return False, f"Forbidden special/symlink/gitlink file mode in diff: `{line}`"
+        m = _DIFF_HEADER_PATH_RX.match(line)
+        if m:
+            if m.group(1) is not None:
+                # diff --git a/foo b/bar
+                tokens = m.group(1).strip().split()
+                for tok in tokens:
+                    if _is_unsafe_patch_path(tok):
+                        return False, f"Unsafe path in diff header: `{tok}`"
+            elif m.group(2) is not None:
+                # --- a/foo or +++ b/bar (optional timestamp after tab)
+                path_part = m.group(2).split("\t", 1)[0].strip()
+                if _is_unsafe_patch_path(path_part):
+                    return False, f"Unsafe target path in patch header: `{path_part}`"
+            elif m.group(3) is not None:
+                if _is_unsafe_patch_path(m.group(3)):
+                    return False, f"Unsafe rename/copy path in patch header: `{m.group(3)}`"
+    return True, "ok"
 
 
 def _gh_token() -> str:
@@ -86,6 +160,12 @@ def cmd_status() -> int:
 
 
 def cmd_package(bounty_id: str, summary: str = "") -> int:
+    ok_id, clean_id = _validate_bounty_id(bounty_id)
+    if not ok_id:
+        print(f"⛔ [TRUST BOUNDARY BLOCK] {clean_id}")
+        return 1
+    bounty_id = clean_id
+
     rec_path = STAGED_DIR / f"{bounty_id}.json"
     if not rec_path.is_file():
         print(f"❌ Staged задача `{bounty_id}` не найдена в `{STAGED_DIR}`.")
@@ -94,29 +174,60 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
     sbox = Path(rec.get("sandbox_path", ""))
     diff_txt = ""
     if sbox.is_dir():
-        subprocess.run(["git", "-C", str(sbox), "add", "-N", "."], check=False)
-        diff_res = subprocess.run(["git", "-C", str(sbox), "diff"], capture_output=True, text=True, check=True)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "add", "-N", "."], check=False)
+        diff_res = subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "diff"], capture_output=True, text=True, check=True)
         diff_txt = diff_res.stdout.strip()
 
     if not diff_txt:
         # Check isolated Fedora 44 bounty-builder-sandbox bridge (/v1/diff)
         wtok_file = WORKSPACE / ".worker_token"
-        wtok = wtok_file.read_text(encoding="utf-8").strip() if wtok_file.is_file() else os.environ.get("BOUNTY_WORKER_TOKEN", "")
+        wtok = os.environ.get("BOUNTY_WORKER_TOKEN", "").strip() or (
+            wtok_file.read_text(encoding="utf-8").strip() if wtok_file.is_file() else ""
+        )
+        worker_url = os.environ.get("BOUNTY_WORKER_URL", "http://bounty-worker:18798").rstrip("/")
         if wtok:
+            direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             try:
                 wreq = urllib.request.Request(
-                    "http://bounty-worker:18798/v1/diff",
+                    f"{worker_url}/v1/diff",
                     data=json.dumps({"workspace_id": bounty_id}).encode("utf-8"),
                     headers={"X-Worker-Token": wtok, "Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(wreq, timeout=30) as wresp:
-                    wdata = json.loads(wresp.read().decode("utf-8"))
-                    diff_txt = str(wdata.get("diff") or "").strip()
-                    if diff_txt and sbox.is_dir():
-                        subprocess.run(["git", "-C", str(sbox), "apply", "-"], input=diff_txt + "\n", text=True, check=False)
+                with direct_opener.open(wreq, timeout=30) as wresp:
+                    max_rpc = _MAX_WORKER_DIFF_BYTES + 65536
+                    raw_rpc = wresp.read(max_rpc + 1)
+                    if len(raw_rpc) > max_rpc:
+                        print(f"⛔ [TRUST BOUNDARY BLOCK] Worker /v1/diff response exceeded {max_rpc} bytes cap.")
+                        return 1
+                    wdata = json.loads(raw_rpc.decode("utf-8"))
+                    candidate_diff = str(wdata.get("diff") or "").strip()
             except Exception:
-                pass
+                candidate_diff = ""
+
+            if candidate_diff:
+                ok_diff, reason = _validate_safe_unified_diff(candidate_diff)
+                if not ok_diff:
+                    print(f"⛔ [TRUST BOUNDARY BLOCK] Rejected untrusted diff from worker: {reason}")
+                    return 1
+                if sbox.is_dir():
+                    chk = subprocess.run(
+                        ["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "apply", "--check", "-"],
+                        input=candidate_diff + "\n",
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if chk.returncode != 0:
+                        print(f"⛔ [TRUST BOUNDARY BLOCK] Worker diff failed `git apply --check`: {chk.stderr.strip()[:240]}")
+                        return 1
+                    subprocess.run(
+                        ["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "apply", "-"],
+                        input=candidate_diff + "\n",
+                        text=True,
+                        check=True,
+                    )
+                diff_txt = candidate_diff
 
     if not diff_txt:
         print(f"⚠️ Ни в `{sbox}`, ни в воркере `bounty-builder-sandbox:{bounty_id}` нет изменений (`git diff` пуст). Сначала внеси патч и прогони тесты!")
@@ -152,6 +263,12 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
 
 
 def cmd_approve(bounty_id: str) -> int:
+    ok_id, clean_id = _validate_bounty_id(bounty_id)
+    if not ok_id:
+        print(f"⛔ [TRUST BOUNDARY BLOCK] {clean_id}")
+        return 1
+    bounty_id = clean_id
+
     rec_path = STAGED_DIR / f"{bounty_id}.json"
     if not rec_path.is_file():
         print(f"❌ Задача `{bounty_id}` не найдена.")
@@ -220,12 +337,12 @@ def cmd_approve(bounty_id: str) -> int:
     }
 
     time.sleep(3)
-    subprocess.run(["git", "-C", str(sbox), "checkout", "-B", branch_name], check=True)
-    subprocess.run(["git", "-C", str(sbox), "config", "user.name", os.environ.get("GIT_AUTHOR_NAME", "BastionLab Operator")], check=True)
-    subprocess.run(["git", "-C", str(sbox), "config", "user.email", os.environ.get("GIT_AUTHOR_EMAIL", "operator@example.com")], check=True)
-    subprocess.run(["git", "-C", str(sbox), "add", "-A"], check=True)
-    subprocess.run(["git", "-C", str(sbox), "commit", "-m", rec.get("summary") or f"fix: resolve #{rec['issue_number']}"], check=True)
-    subprocess.run(["git", "-C", str(sbox), "push", "--force", fork_clone, f"{branch_name}:{branch_name}"], env=git_env, check=True, timeout=45)
+    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "checkout", "-B", branch_name], check=True)
+    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.name", os.environ.get("GIT_AUTHOR_NAME", "BastionLab Operator")], check=True)
+    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.email", os.environ.get("GIT_AUTHOR_EMAIL", "operator@example.com")], check=True)
+    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "add", "-A"], check=True)
+    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "commit", "-m", rec.get("summary") or f"fix: resolve #{rec['issue_number']}"], check=True)
+    subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "push", "--force", fork_clone, f"{branch_name}:{branch_name}"], env=git_env, check=True, timeout=45)
 
     pr_payload = json.dumps({
         "title": rec.get("summary") or f"fix: resolve #{rec['issue_number']}",
@@ -250,6 +367,12 @@ def cmd_approve(bounty_id: str) -> int:
 
 
 def cmd_cancel(bounty_id: str) -> int:
+    ok_id, clean_id = _validate_bounty_id(bounty_id)
+    if not ok_id:
+        print(f"⛔ [TRUST BOUNDARY BLOCK] {clean_id}")
+        return 1
+    bounty_id = clean_id
+
     rec_path = STAGED_DIR / f"{bounty_id}.json"
     if rec_path.is_file():
         rec = _read_json(rec_path, {})

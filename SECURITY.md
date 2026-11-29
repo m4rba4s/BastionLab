@@ -38,6 +38,14 @@ BastionLab is designed around **defense-in-depth containment** under the assumpt
 ` magic bytes. `send_tg_file.py` enforces `PIL.Image.MAX_IMAGE_PIXELS = 40_000_000` and fails closed on decompression bombs without uploading them.
    - **V6 (`bounty_id` Path Traversal)**: `bounty_ctl.py` enforces `^[A-Za-z0-9._-]{1,96}$` (no `..`) plus resolved `STAGED_DIR` containment checks in `cmd_package`, `cmd_approve`, and `cmd_cancel`.
 
+7. **Single-Owner Telegram Ingress & Egress Lockdown (`core_extensions/telegram_runtime.py`)**
+   - **2-Factor `numeric_id|username` (AND) Binding**: Entries in `allowFrom` using `id|username` require BOTH the immutable Telegram numeric `user_id` AND case-insensitive `@username` to match; bare username takeover cannot impersonate the owner.
+   - **Pre-Queue Anti-Bot / Anti-Channel Wall**: Rejects `user.is_bot`, inline `via_bot`, anonymous `sender_chat`, and `is_automatic_forward` updates *before* allocating per-chat reorder queues or worker tasks.
+   - **Private-Only Mode & Auto-Leave Groups (`groupPolicy: "disabled"`)**: Silently drops non-private chats and invokes `leave_chat()` immediately on group messages or `my_chat_member` invitations.
+   - **Silent-Drop & Disabled Pairing (`allowPairing: false`)**: Unauthorized senders receive zero replies, zero pairing codes, and `pairing.json` approvals are ignored.
+   - **Outbound `chat_id` Guard**: `send()` and `send_delta()` refuse delivery to any `chat_id` outside the authorized owner IDs even if an internal tool attempts redirection.
+   - **External Forward Prompt Barrier**: Messages forwarded from external bots, users, or channels are isolated inside `<untrusted_forwarded_telegram_message>` with closing-tag breakout escaping.
+
 ## Explicit Scope & Residual Trust Boundaries (What This Does NOT Guarantee)
 
 To keep security claims realistic and verifiable, BastionLab explicitly recognizes the following residual trust boundaries:

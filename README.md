@@ -5,10 +5,10 @@
 [![Architecture](https://img.shields.io/badge/Architecture-4--Container%20Isolated%20Stack-0f172a?style=flat-square)](#architecture)
 [![Sandbox](https://img.shields.io/badge/Sandbox-nftables%20%2B%20RO%20RootFS%20%2B%20SELinux%20:Z-16a34a?style=flat-square)](#security--trust-boundaries)
 [![Cognitive Bus](https://img.shields.io/badge/Cognitive%20Bus-Redis%20Lua%20%2B%20NetworkX%20ABC-2563eb?style=flat-square)](#1-cognitive--affective-engine-synapse-redis--affect-pid)
-[![Self-Tests](https://img.shields.io/badge/Self--Tests-38%2F38%20PASS-059669?style=flat-square)](#measured-verification--stress-benchmarks)
+[![Self-Tests](https://img.shields.io/badge/Self--Tests-49%2F49%20PASS-059669?style=flat-square)](#measured-verification--stress-benchmarks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-eab308?style=flat-square)](LICENSE)
 
-> **BastionLab** is an experimental, self-hosted multi-container laboratory for **autonomous security research, systems engineering (Rust, C/C++, Go, eBPF, RE/Z3), bug-bounty workflows, and cross-domain R&D synthesis** — combining container isolation, kernel-level egress filtering, adversarial Sidecar-to-Core RPC trust boundaries, an experimental Redis-backed affective controller, and reproducible zero-token security tooling.
+> **BastionLab** is an experimental, self-hosted multi-container laboratory for **autonomous security research, systems engineering (Rust, C/C++, Go, eBPF, RE/Z3), bug-bounty workflows, and cross-domain R&D synthesis** — combining container isolation, kernel-level egress filtering, adversarial Sidecar-to-Core RPC trust boundaries, single-owner Telegram ingress/egress lockdown, an experimental Redis-backed affective controller, and reproducible zero-token security tooling.
 
 ---
 
@@ -18,7 +18,7 @@ Untrusted execution capabilities (browser automation, third-party repo compilati
 
 ```mermaid
 flowchart LR
-    OP["Operator (Telegram / CLI)"] -->|Outbound Long-Polling| CORE["nanobot Core<br/>(Python 3.12 + Z3 + Tree-sitter + Zig CC)"]
+    OP["Single Owner (Telegram 2FA id|handle)"] -->|Outbound Long-Polling + Silent-Drop Wall| CORE["nanobot Core<br/>(Python 3.12 + Z3 + Tree-sitter + Zig CC)"]
 
     CORE <-->|"botz-synapse-ipc (internal: true)<br/>RESP2 + Lua + 256-bit AUTH"| REDIS["synapse-redis<br/>(Redis 7.4 Alpine, RO RootFS,<br/>11 Admin Cmds Disabled)"]
     CORE <-->|"botz-browser-ipc (internal: true)<br/>HTTP RPC + X-Browser-Token"| BROWSER["aegis-browser<br/>(Patchright + Xvfb, RO RootFS,<br/>DNS-Rebind & Two-Phase Lock)"]
@@ -68,16 +68,17 @@ Discrete turn-delta signature tracking prevents sliding-window integral windup, 
 
 ## Security & Trust Boundaries
 
-See [`SECURITY.md`](SECURITY.md) for the full containment architecture, **Sidecar-to-Core RPC hardening (`V1`–`V6`)**, and explicit residual trust boundaries (shared Linux kernel, Docker daemon trust, core compromise blast radius, and upstream image supply chain).
+See [`SECURITY.md`](SECURITY.md) for the full containment architecture, **Sidecar-to-Core RPC hardening (`V1`–`V6`)**, **Single-Owner Telegram Lockdown**, and explicit residual trust boundaries (shared Linux kernel, Docker daemon trust, core compromise blast radius, and upstream image supply chain).
 
 ---
 
 ## Measured Verification & Stress Benchmarks
 
-Self-tested with 3 automated zero-token suites in [`tests/`](tests/):
+Self-tested with 4 automated zero-token suites in [`tests/`](tests/):
 
 | Contour | Verification Test | Measured Result | Status |
 | :--- | :--- | :--- | :---: |
+| **`TG-LOCKDOWN`** | Single-owner Telegram fortress (`tests/telegram_lockdown_suite.py`): 2FA `id\|username` (AND), username theft, bot pre-queue drop, `via_bot`/channel spoof, group auto-leave + `my_chat_member`, silent-drop without pairing, outbound `chat_id` guard, forwarded bot prompt barrier | **11/11** assertions passed in **`54.4 ms`** (`0` replies to strangers, `0` bot buffer allocs) | PASS |
 | **`SIDECAR-TO-CORE`** | Adversarial mock compromised sidecars (`tests/trust_boundary_suite.py`): 9 malicious `git apply` diffs (symlinks/hooks/C-quoted octal `"\056git"`/traversal/binary), tag breakouts, 3MB/13MB OOM floods, malicious RESP2 frames (`$99M`/`*99K`/depth-25/70KB line), fake PNG + 81MP decompression bomb, `bounty_id` traversal | **7/7** attack classes blocked fail-closed in **`1.82 s`** (`0` escapes, `0` OOM) | PASS |
 | **`SEC-REDIS`** | `NOAUTH` / `WRONGPASS` + `read_only` rootfs + `11/11` disabled admin cmds (`CONFIG`/`FLUSHALL`/`MODULE`/`SHUTDOWN`) | 100% blocked | PASS |
 | **`CHAOS-BREAKER`** | 100 consecutive calls during Redis outage + Lua vs Python $e^{-\lambda t}$ parity | **`0.082 ms`** total (**`0.8 µs/call`**), $\Delta_{\max} = 0.000000$ | PASS |
@@ -97,7 +98,7 @@ cd BastionLab
 
 # 1. Configure primary credentials
 cp .env.example .env && chmod 600 .env
-# Edit .env and set GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_USER_ID
+# Edit .env and set GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_USER_ID, TELEGRAM_USERNAME
 
 # 2. Auto-generate 256-bit internal IPC tokens (0600), copy bundled skills,
 #    build all containers (overlaying core_extensions/), and wire IPC bridges

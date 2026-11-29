@@ -157,10 +157,13 @@
       "enabled": true,
       "token": "${TELEGRAM_BOT_TOKEN}",
       "allowFrom": [
-        "${TELEGRAM_USER_ID}"
+        "${TELEGRAM_USER_ID}|${TELEGRAM_USERNAME}"
       ],
       "proxy": "",
-      "groupPolicy": "mention",
+      "groupPolicy": "disabled",
+      "allowPairing": false,
+      "blockBots": true,
+      "autoLeaveGroups": true,
       "mode": "polling",
       "replyToMessage": false,
       "reactEmoji": "👀",

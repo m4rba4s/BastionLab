@@ -1,0 +1,57 @@
+name: botz-worker
+
+services:
+  bounty-worker:
+    build:
+      context: ./bounty_worker
+      dockerfile: Dockerfile
+    image: sandbox-bounty-worker:latest
+    container_name: bounty-builder-sandbox
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./worker_state:/work:Z
+    networks:
+      worker-ipc:
+        aliases:
+          - bounty-worker
+          - bounty-builder-sandbox
+      worker-egress: {}
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - CHOWN
+      - KILL
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777,exec
+      - /run:size=32m,mode=0755
+    cpus: 4.0
+    mem_limit: 6g
+    memswap_limit: 6g
+    pids_limit: 512
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "2"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18798/health', timeout=4)"]
+      interval: 25s
+      timeout: 5s
+      retries: 3
+      start_period: 8s
+
+networks:
+  worker-ipc:
+    name: botz-worker-ipc
+    internal: true
+  worker-egress:
+    name: botz-worker-egress
+    driver: bridge

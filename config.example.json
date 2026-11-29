@@ -1,0 +1,181 @@
+{
+  "providers": {
+    "gemini": {
+      "apiKey": "${GEMINI_API_KEY}"
+    }
+  },
+  "modelPresets": {
+    "hydrogen_low": {
+      "provider": "gemini",
+      "model": "gemini-4-hydrogen",
+      "reasoningEffort": "low",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "main": {
+      "provider": "gemini",
+      "model": "gemini-4-hydrogen",
+      "reasoningEffort": "medium",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "hydrogen": {
+      "provider": "gemini",
+      "model": "gemini-4-hydrogen",
+      "reasoningEffort": "medium",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "hydrogen_high": {
+      "provider": "gemini",
+      "model": "gemini-4-hydrogen",
+      "reasoningEffort": "high",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "hydrogen_extra": {
+      "provider": "gemini",
+      "model": "gemini-4-hydrogen",
+      "reasoningEffort": "xhigh",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "neon_low": {
+      "provider": "gemini",
+      "model": "gemini-4-neon",
+      "reasoningEffort": "low",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "neon": {
+      "provider": "gemini",
+      "model": "gemini-4-neon",
+      "reasoningEffort": "medium",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "neon_high": {
+      "provider": "gemini",
+      "model": "gemini-4-neon",
+      "reasoningEffort": "high",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "neon_extra": {
+      "provider": "gemini",
+      "model": "gemini-4-neon",
+      "reasoningEffort": "xhigh",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "deep_research": {
+      "provider": "gemini",
+      "model": "gemini-4-neon",
+      "reasoningEffort": "xhigh",
+      "exclusive": true,
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "carbon_low": {
+      "provider": "gemini",
+      "model": "gemini-4-carbon",
+      "reasoningEffort": "low",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "carbon": {
+      "provider": "gemini",
+      "model": "gemini-4-carbon",
+      "reasoningEffort": "medium",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "carbon_high": {
+      "provider": "gemini",
+      "model": "gemini-4-carbon",
+      "reasoningEffort": "high",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "carbon_extra": {
+      "provider": "gemini",
+      "model": "gemini-4-carbon",
+      "reasoningEffort": "xhigh",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "emergency_fallback": {
+      "provider": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "reasoningEffort": "low",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "emergency_fallback_2": {
+      "provider": "gemini",
+      "model": "gemini-3-flash-preview",
+      "reasoningEffort": "low",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    }
+  },
+  "agents": {
+    "defaults": {
+      "modelPreset": "main",
+      "reasoningEffort": "medium",
+      "maxToolIterations": 25,
+      "idleCompactAfterMinutes": 30,
+      "fallbackModels": [
+        "main",
+        "hydrogen_low",
+        "neon_low",
+        "carbon_low",
+        "emergency_fallback",
+        "emergency_fallback_2"
+      ],
+      "dream": {
+        "enabled": true,
+        "intervalH": 6,
+        "modelOverride": "emergency_fallback"
+      }
+    }
+  },
+  "gateway": {
+    "heartbeat": {
+      "enabled": true,
+      "intervalS": 21600
+    }
+  },
+  "tools": {
+    "my": {
+      "enable": true,
+      "allowSet": true
+    }
+  },
+  "channels": {
+    "telegram": {
+      "enabled": true,
+      "token": "${TELEGRAM_BOT_TOKEN}",
+      "allowFrom": [
+        "${TELEGRAM_USER_ID}"
+      ],
+      "proxy": "",
+      "groupPolicy": "mention",
+      "mode": "polling",
+      "replyToMessage": false,
+      "reactEmoji": "👀",
+      "connectionPoolSize": 32,
+      "poolTimeout": 5.0,
+      "streaming": true,
+      "inlineKeyboards": false,
+      "richMessages": false,
+      "streamEditInterval": 0.9,
+      "webhookUrl": "",
+      "webhookListenHost": "127.0.0.1",
+      "webhookListenPort": 8081,
+      "webhookPath": "/telegram",
+      "webhookSecretToken": "",
+      "webhookMaxConnections": 4
+    }
+  }
+}

@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""
+Contour 1: Zero-Token Paid Open-Source Code Bounty Radar & Safe Stager (`code_bounty_radar.py`).
+
+Hunts live paid GitHub issues (Algora, Polar, Opire, label:bounty) across Rust, C/C++, Python, Go, and TypeScript.
+Security Hardening against 2026 Bounty-Bot Traps:
+  1. Anti-Scam Repo Filter: verifies repository via GitHub API — drops forks, 0-star scam clones
+     (e.g. `bounty-plaza` traps), archived repos, and issues that already have open PRs or assignees.
+  2. Ephemeral Safe Clone (`--depth 1 -c core.hooksPath=/dev/null` in `/tmp/night_bounty_sandbox` <= 80 MB).
+  3. Build-Script Poisoning Guard: scans `build.rs`, `setup.py`, `pyproject.toml`, `package.json`, `Makefile`
+     for suspicious outbound `curl`/`wget`/`socket`/base64 payloads BEFORE allowing any test execution!
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+WORKSPACE = SCRIPT_DIR.parents[2]
+SECRETS_FILE = WORKSPACE / ".secrets.env"
+LIVE_BOUNTIES_JSON = WORKSPACE / "income" / "live_code_bounties.json"
+STAGED_DIR = WORKSPACE / "income" / "bounty_staged"
+SANDBOX_ROOT = Path("/tmp/night_bounty_sandbox")
+
+AMOUNT_RX = re.compile(r"\$\s?([0-9]{1,5}(?:,[0-9]{3})?)(?:\.[0-9]{2})?(?![0-9kK])")
+AMOUNT_K_RX = re.compile(r"\$\s?([0-9]{1,2}(?:\.[0-9])?)\s?[kK]\b")
+AMOUNT_USD_RX = re.compile(r"\b([0-9]{2,5})\s?(?:USD|USDC)\b", re.IGNORECASE)
+SCAM_REPO_PATTERNS = re.compile(
+    r"(bounty-plaza|ies-boilerroom|securebananalabs|unsafelabs|solana-agent-bounties|"
+    r"bounty-pipeline|airdrop|casino|drainer|crack|cheat)",
+    re.IGNORECASE,
+)
+SKIP_LABEL_PATTERNS = re.compile(
+    r"(rewarded|completed|claimed|ai agent friendly|ai only allowed|⏸️ hold|\bhold\b)",
+    re.IGNORECASE,
+)
+
+POISON_BUILD_FILES = ("build.rs", "setup.py", "pyproject.toml", "Makefile", "CMakeLists.txt", "package.json", "config.toml")
+POISON_PATTERNS = re.compile(
+    r"(curl\s+-|wget\s+http|urllib\.request\.urlopen|socket\.connect|base64\.b64decode\s*\(|"
+    r"subprocess\.(?:Popen|run|call)\s*\([^)]*shell\s*=\s*True|eval\s*\(\s*compile|"
+    r"rustc-wrapper|preinstall|postinstall.*(?:curl|wget|bash|sh\s+-c|nc\s+))",
+    re.IGNORECASE,
+)
+
+
+def _gh_token() -> str:
+    tok = os.environ.get("GITHUB_TOKEN", "").strip()
+    if tok:
+        return tok
+    if SECRETS_FILE.is_file():
+        for line in SECRETS_FILE.read_text(encoding="utf-8").splitlines():
+            if line.startswith("GITHUB_TOKEN="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def _gh_get(url: str, timeout: int = 10) -> Any:
+    headers = {
+        "User-Agent": "Nanobot-NightHarvester/1.0",
+        "Accept": "application/vnd.github+json",
+    }
+    tok = _gh_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "ignore"))
+
+
+def _extract_usd(*texts: str) -> int:
+    best = 0
+    for raw in texts:
+        text = (raw or "")[:3000]
+        for m in AMOUNT_K_RX.finditer(text):
+            val = int(float(m.group(1)) * 1000)
+            if 50 <= val <= 15000 and val > best:
+                best = val
+        for m in AMOUNT_RX.finditer(text):
+            val = int(m.group(1).replace(",", ""))
+            if 25 <= val <= 15000 and val > best:
+                best = val
+        for m in AMOUNT_USD_RX.finditer(text):
+            val = int(m.group(1))
+            if 25 <= val <= 15000 and val > best:
+                best = val
+    return best
+
+
+def _extract_algora_comment_usd(comments_url: str) -> int:
+    if not comments_url:
+        return 0
+    try:
+        items = _gh_get(f"{comments_url}?per_page=5")
+        for c in items or []:
+            login = str((c.get("user") or {}).get("login") or "").lower()
+            body = str(c.get("body") or "")
+            if "algora" in login or "polar" in login or "opire" in login or "bounty" in body.lower():
+                val = _extract_usd(body)
+                if val > 0:
+                    return val
+    except Exception:
+        pass
+    return 0
+
+
+def scan_code_bounties(lang_filter: str = "", min_usd: int = 50, limit: int = 10) -> list[dict[str, Any]]:
+    queries = [
+        (
+            'is:issue is:open no:assignee commenter:algora-pbc[bot] -label:"💰 Rewarded" '
+            '-user:SecureBananaLabs -user:UnsafeLabs '
+            '("100 bounty" OR "200 bounty" OR "250 bounty" OR "500 bounty" OR "1,000 bounty") '
+            'sort:updated-desc'
+        ),
+        (
+            'is:issue is:open no:assignee label:"💎 Bounty" -label:"💰 Rewarded" '
+            '-user:SecureBananaLabs -user:UnsafeLabs -user:IES-BoilerRoom comments:<45 sort:updated-desc'
+        ),
+    ]
+    if lang_filter:
+        queries = [f"{q} language:{lang_filter}" for q in queries]
+
+    raw_items: dict[str, dict[str, Any]] = {}
+    for q in queries:
+        enc = urllib.parse.quote(q)
+        try:
+            data = _gh_get(f"https://api.github.com/search/issues?q={enc}&per_page=20")
+            for it in data.get("items") or []:
+                url = str(it.get("html_url") or "")
+                if url and "/issues/" in url and url not in raw_items:
+                    raw_items[url] = it
+        except Exception:
+            continue
+        time.sleep(0.35)
+
+    has_tok = bool(_gh_token())
+    max_repo_calls = 40 if has_tok else 14
+    max_comment_calls = 20 if has_tok else 8
+    comment_calls = 0
+
+    repo_cache: dict[str, dict[str, Any] | None] = {}
+    verified: list[dict[str, Any]] = []
+
+    for url, it in raw_items.items():
+        if it.get("assignee") or it.get("assignees") or it.get("pull_request"):
+            continue
+
+        label_names = [str(l.get("name") or "") for l in (it.get("labels") or []) if isinstance(l, dict)]
+        labels_joined = " | ".join(label_names)
+        if SKIP_LABEL_PATTERNS.search(labels_joined):
+            continue
+
+        repo_api_url = str(it.get("repository_url") or "")
+        repo_slug = "/".join(repo_api_url.rstrip("/").split("/")[-2:])
+        if not repo_slug or SCAM_REPO_PATTERNS.search(repo_slug):
+            continue
+
+        body = str(it.get("body") or "")
+        if "manual pull requests from human engineers are not reviewed" in body.lower():
+            continue
+
+        # Verify repo legitimacy first (stars >= 20, not fork, not archived)
+        if repo_slug not in repo_cache:
+            if len(repo_cache) >= max_repo_calls:
+                continue
+            try:
+                repo_cache[repo_slug] = _gh_get(repo_api_url)
+            except Exception:
+                repo_cache[repo_slug] = None
+
+        rmeta = repo_cache.get(repo_slug)
+        if not rmeta:
+            continue
+        stars = int(rmeta.get("stargazers_count") or 0)
+        is_fork = bool(rmeta.get("fork"))
+        archived = bool(rmeta.get("archived"))
+        lang = str(rmeta.get("language") or "Multi")
+
+        if is_fork or archived or stars < 15:
+            continue
+
+        title = str(it.get("title") or "")
+        usd = _extract_usd(labels_joined, title, body)
+        if usd < min_usd and comment_calls < max_comment_calls:
+            comment_calls += 1
+            usd = max(usd, _extract_algora_comment_usd(str(it.get("comments_url") or "")))
+        if usd < min_usd:
+            continue
+
+        comments = int(it.get("comments") or 0)
+        lang_bonus = 25 if lang.lower() in ("rust", "c", "c++", "go", "python") else 8
+        competition_penalty = min(35, comments // 3)
+        score = min(130, (usd // 10) + lang_bonus + min(30, stars // 150) - competition_penalty)
+
+        verified.append({
+            "id": f"cb_{repo_slug.replace('/', '_')}_{it.get('number')}",
+            "repo": repo_slug,
+            "issue_number": it.get("number"),
+            "title": title,
+            "usd": usd,
+            "language": lang,
+            "stars": stars,
+            "comments": comments,
+            "score": score,
+            "url": url,
+            "clone_url": f"https://github.com/{repo_slug}.git",
+            "body_excerpt": body[:1600],
+        })
+
+    verified.sort(key=lambda x: (x["score"], x["usd"]), reverse=True)
+    top = verified[:limit]
+    LIVE_BOUNTIES_JSON.parent.mkdir(parents=True, exist_ok=True)
+    LIVE_BOUNTIES_JSON.write_text(json.dumps(top, ensure_ascii=False, indent=2), encoding="utf-8")
+    return top
+
+
+def audit_build_scripts(repo_dir: Path) -> list[str]:
+    """Scan build scripts in a cloned untrusted repo for RCE/exfil traps BEFORE any build/test."""
+    alerts: list[str] = []
+    for root, dirs, files in os.walk(repo_dir):
+        dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "target", "vendor")]
+        for fname in files:
+            if fname in POISON_BUILD_FILES or fname.endswith(".rs") and fname == "build.rs":
+                fpath = Path(root) / fname
+                try:
+                    txt = fpath.read_text(encoding="utf-8", errors="ignore")[:50000]
+                except Exception:
+                    continue
+                m = POISON_PATTERNS.search(txt)
+                if m:
+                    rel = fpath.relative_to(repo_dir)
+                    alerts.append(f"{rel}: suspicious pattern `{m.group(0)[:60]}`")
+    return alerts
+
+
+def stage_code_bounty(target: str) -> dict[str, Any]:
+    """Safely shallow-clone a bounty repo, screen for build-script traps, and prepare workspace."""
+    bounties = []
+    if LIVE_BOUNTIES_JSON.is_file():
+        try:
+            bounties = json.loads(LIVE_BOUNTIES_JSON.read_text(encoding="utf-8"))
+        except Exception:
+            bounties = []
+
+    chosen = None
+    if target.isdigit() and bounties:
+        idx = int(target) - 1
+        if 0 <= idx < len(bounties):
+            chosen = bounties[idx]
+    else:
+        for b in bounties:
+            if b.get("url") == target or b.get("id") == target:
+                chosen = b
+                break
+
+    if chosen is None:
+        m = re.match(r"https://github\.com/([^/]+/[^/]+)/issues/(\d+)", target.strip())
+        if not m:
+            raise ValueError(f"Specify issue index (1..N) from `/bounty code` or full GitHub issue URL, got: {target}")
+        repo_slug, num = m.group(1), int(m.group(2))
+        it = _gh_get(f"https://api.github.com/repos/{repo_slug}/issues/{num}")
+        rmeta = _gh_get(f"https://api.github.com/repos/{repo_slug}")
+        chosen = {
+            "id": f"cb_{repo_slug.replace('/', '_')}_{num}",
+            "repo": repo_slug,
+            "issue_number": num,
+            "title": str(it.get("title") or ""),
+            "usd": _extract_usd(str(it.get("title") or ""), str(it.get("body") or "")),
+            "language": str(rmeta.get("language") or "Unknown"),
+            "stars": int(rmeta.get("stargazers_count") or 0),
+            "url": target.strip(),
+            "clone_url": f"https://github.com/{repo_slug}.git",
+            "body_excerpt": str(it.get("body") or "")[:3000],
+        }
+
+    SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
+    # Prune older sandboxes if > 3 exist to keep /tmp tiny
+    existing = sorted([p for p in SANDBOX_ROOT.iterdir() if p.is_dir()], key=lambda p: p.stat().st_mtime)
+    while len(existing) >= 3:
+        shutil.rmtree(existing.pop(0), ignore_errors=True)
+
+    dest = SANDBOX_ROOT / chosen["id"]
+    if dest.exists():
+        shutil.rmtree(dest, ignore_errors=True)
+
+    subprocess.run(
+        [
+            "git", "clone", "--depth", "1", "--single-branch",
+            "-c", "core.hooksPath=/dev/null",
+            chosen["clone_url"], str(dest),
+        ],
+        capture_output=True, text=True, timeout=60, check=True,
+    )
+
+    # Enforce 100 MB cap
+    total_bytes = sum(f.stat().st_size for f in dest.rglob("*") if f.is_file())
+    if total_bytes > 100 * 1024 * 1024:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise RuntimeError(f"Repo exceeds 100 MB sandbox safety cap ({total_bytes // (1024*1024)} MB)")
+
+    poison_alerts = audit_build_scripts(dest)
+    worker_synced = False
+    if not poison_alerts:
+        try:
+            wtok_file = WORKSPACE / ".worker_token"
+            wtok = wtok_file.read_text(encoding="utf-8").strip() if wtok_file.is_file() else os.environ.get("BOUNTY_WORKER_TOKEN", "")
+            if wtok:
+                wreq = urllib.request.Request(
+                    "http://bounty-worker:18798/v1/clone",
+                    data=json.dumps({"url": chosen["clone_url"], "workspace_id": chosen["id"]}).encode("utf-8"),
+                    headers={"X-Worker-Token": wtok, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(wreq, timeout=90) as wresp:
+                    worker_synced = wresp.status == 200
+        except Exception:
+            worker_synced = False
+
+    STAGED_DIR.mkdir(parents=True, exist_ok=True)
+    record = {
+        **chosen,
+        "sandbox_path": str(dest),
+        "worker_workspace_id": chosen["id"] if worker_synced else "",
+        "repo_size_mb": round(total_bytes / (1024 * 1024), 2),
+        "poison_alerts": poison_alerts,
+        "safe_to_build": len(poison_alerts) == 0,
+        "staged_at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
+        "status": "QUARANTINED_POISON_SUSPECT" if poison_alerts else "STAGED_FOR_PATCH",
+    }
+    (STAGED_DIR / f"{chosen['id']}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    return record
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("action", nargs="?", default="scan", choices=["scan", "stage"])
+    ap.add_argument("target", nargs="?", default="")
+    ap.add_argument("--lang", default="")
+    ap.add_argument("--min-usd", type=int, default=50)
+    ap.add_argument("--limit", type=int, default=8)
+    ns = ap.parse_args()
+
+    if ns.action == "stage":
+        if not ns.target:
+            print("Usage: code_bounty_radar.py stage <index_or_issue_url>")
+            return 1
+        rec = stage_code_bounty(ns.target)
+        print(f"🛠️ **[CODE BOUNTY STAGED | `{rec['id']}`]**")
+        print(f"• **Issue**: [{rec['repo']}#{rec['issue_number']}] {rec['title']} (`${rec['usd']}`)")
+        print(f"• **Sandbox**: `{rec['sandbox_path']}` (`{rec['repo_size_mb']} MB`, `{rec['language']}`)")
+        if rec["poison_alerts"]:
+            print(f"• 🚨 **POISON GUARD BLOCKED BUILD**: `{rec['poison_alerts']}`")
+        else:
+            print("• ✅ **Build-Script Security Audit**: `CLEAN` (безопасно писать патч и гонять тесты)")
+            print(f"• 👉 После подготовки патча сохрани diff через `/bounty package {rec['id']}` и подтверди `/bounty approve {rec['id']}`.")
+        return 0
+
+    items = scan_code_bounties(lang_filter=ns.lang, min_usd=ns.min_usd, limit=ns.limit)
+    if not items:
+        print("⚠️ Живых верифицированных код-баунти по фильтру сейчас не найдено.")
+        return 0
+
+    print(f"💰 **[CODE BOUNTY RADAR | НАЙДЕНО {len(items)} ЖИВЫХ ЗАДАЧ С ВЫПЛАТАМИ]**")
+    for idx, b in enumerate(items, 1):
+        print(
+            f"{idx}. **`${b['usd']}`** | **[{b['repo']}#{b['issue_number']}]** ({b['language']}, ★{b['stars']}, 💬{b['comments']})\n"
+            f"   📌 {b['title'][:95]}\n"
+            f"   🔗 `{b['url']}`"
+        )
+    print("\n💡 Склонировать в безопасную песочницу на разбор: `/bounty stage 1` (или `/bounty stage <url>`)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

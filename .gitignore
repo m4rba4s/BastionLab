@@ -1,0 +1,25 @@
+# Secrets & Runtime Credentials
+.env
+.secrets.env
+.gemini_keys.json
+.audit_private.txt
+.*_token
+*.pem
+*.key
+id_ed25519*
+
+# Isolated Container State & Backups
+backups/
+browser_state/
+synapse_state/
+worker_state/
+data/
+!config.example.json
+
+# Python / Build Artifacts
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+dist/
+build/

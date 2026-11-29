@@ -1,0 +1,67 @@
+name: botz-synapse
+
+services:
+  synapse-redis:
+    image: mirror.gcr.io/library/redis:7.4-alpine
+    container_name: synapse-redis
+    restart: unless-stopped
+    env_file: .env
+    command:
+      - sh
+      - -c
+      - >-
+        exec redis-server
+        --bind 0.0.0.0
+        --port 6379
+        --requirepass "$$SYNAPSE_REDIS_PASS"
+        --maxmemory 96mb
+        --maxmemory-policy volatile-lru
+        --appendonly yes
+        --appendfsync everysec
+        --save 300 10
+        --dir /data
+        --rename-command CONFIG ""
+        --rename-command FLUSHALL ""
+        --rename-command FLUSHDB ""
+        --rename-command SHUTDOWN ""
+        --rename-command DEBUG ""
+        --rename-command MODULE ""
+        --rename-command SLAVEOF ""
+        --rename-command REPLICAOF ""
+        --rename-command BGSAVE ""
+        --rename-command BGREWRITEAOF ""
+        --rename-command SAVE ""
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid
+    volumes:
+      - ./synapse_state:/data:Z
+    networks:
+      - synapse-ipc
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 160m
+    memswap_limit: 160m
+    pids_limit: 64
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+    healthcheck:
+      test: ["CMD", "sh", "-c", "REDISCLI_AUTH=\"$$SYNAPSE_REDIS_PASS\" redis-cli ping | grep -q PONG"]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+      start_period: 5s
+
+networks:
+  synapse-ipc:
+    name: botz-synapse-ipc
+    internal: true

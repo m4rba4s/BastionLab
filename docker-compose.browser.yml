@@ -1,0 +1,56 @@
+name: botz-browser
+
+services:
+  aegis-browser:
+    build:
+      context: ./browser_sandbox
+      dockerfile: Dockerfile
+    image: botz-aegis-browser:latest
+    container_name: aegis-browser
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - AEGIS_IDLE_TIMEOUT_S=600
+      - DISPLAY=:99
+    volumes:
+      - ./browser_state:/state:Z
+    networks:
+      - browser-ipc
+      - browser-egress
+    ports:
+      # On-demand noVNC bound strictly to host loopback (reachable only via SSH/Tailscale tunnel)
+      - "127.0.0.1:18797:6080"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+      - /run:size=64m,mode=0755
+      - /home/pwuser/.cache:size=512m,uid=1000,gid=1000
+      - /home/pwuser/.config:size=128m,uid=1000,gid=1000
+      - /home/pwuser/.pki:size=32m,uid=1000,gid=1000
+    shm_size: "2gb"
+    mem_limit: 3g
+    memswap_limit: 3g
+    pids_limit: 512
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18796/health', timeout=4)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 10s
+
+networks:
+  browser-ipc:
+    name: botz-browser-ipc
+    internal: true
+  browser-egress:
+    name: botz-browser-egress
+    driver: bridge

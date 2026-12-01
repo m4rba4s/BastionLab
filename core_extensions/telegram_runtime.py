@@ -1904,6 +1904,14 @@ class TelegramChannel(BaseChannel):
     def _build_message_metadata(message: Message, user: User) -> dict[str, Any]:
         """Build common Telegram inbound metadata payload."""
         reply_to = getattr(message, "reply_to_message", None)
+        reply_to_text = (
+            (getattr(reply_to, "text", None) or getattr(reply_to, "caption", None) or "")[:1024]
+            if reply_to
+            else ""
+        )
+        raw_user_text = (
+            getattr(message, "text", None) or getattr(message, "caption", None) or ""
+        ).strip()
         return {
             "message_id": message.message_id,
             "user_id": user.id,
@@ -1913,6 +1921,8 @@ class TelegramChannel(BaseChannel):
             "message_thread_id": getattr(message, "message_thread_id", None),
             "is_forum": bool(getattr(message.chat, "is_forum", False)),
             "reply_to_message_id": getattr(reply_to, "message_id", None) if reply_to else None,
+            "reply_to_text": reply_to_text,
+            "raw_user_text": raw_user_text,
         }
 
     async def _extract_reply_context(self, message: Message) -> str | None:

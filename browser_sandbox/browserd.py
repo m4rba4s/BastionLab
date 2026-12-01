@@ -857,7 +857,7 @@ async def handle_stage(request: web.Request) -> web.Response:
             "screenshot_name": shot_name,
             "token_sha256": token_hash,
             "created_at": time.time(),
-            "expires_at": time.time() + 1800,
+            "expires_at": time.time() + 604800,
             "submitted": False,
         }
         rec_path = STAGED_DIR / f"{app_id}.json"
@@ -874,7 +874,7 @@ async def handle_stage(request: web.Request) -> web.Response:
             "filled_fields": filled_summary,
             "missing_required": missing_required,
             "screenshot_name": shot_name,
-            "expires_in_s": 1800,
+            "expires_in_s": 604800,
         })
 
 

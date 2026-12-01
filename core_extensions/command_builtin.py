@@ -436,6 +436,14 @@ BUILTIN_COMMAND_SPECS: tuple[BuiltinCommandSpec, ...] = (
         "[list|approve <code>|deny <code>|revoke <user_id>]",
         accepts_args=True,
     ),
+    BuiltinCommandSpec(
+        "/approve",
+        "Zero-token approval dispatcher",
+        "Approve a pending ATS application or bounty patch (`/approve [id|last|all]`).",
+        "check-circle",
+        "[id|last|all]",
+        accepts_args=True,
+    ),
 )
 
 
@@ -2690,6 +2698,267 @@ async def cmd_evolve(ctx: CommandContext) -> OutboundMessage:
     )
 
 
+import json as _json_approval
+import re as _re_approval
+from pathlib import Path as _Path_approval
+
+_REPLY_ATS_ID_RX = _re_approval.compile(
+    r"(?:/browse\s+approve\s+|STAGE\s+READY\s*\|\s*|PREVIEW\s*\|\s*)(app_[A-Za-z0-9_-]{4,64})\b",
+    _re_approval.IGNORECASE,
+)
+_REPLY_BOUNTY_ID_RX = _re_approval.compile(
+    r"(?:/bounty\s+approve\s+|BOUNTY\s+PATCH\s+READY\s*\|\s*)(cb_[A-Za-z0-9._-]{1,96})\b",
+    _re_approval.IGNORECASE,
+)
+_REPLY_SHORT_OK_RX = _re_approval.compile(
+    r"^(?:"
+    r"подтверждаю|подтвердить|да|ок|ok|окей|го|отправляй|отправь|давай|сдавай|сдай|"
+    r"yes|approve|approved|confirm|send|submit|\+|👍|✅|/approve|/ok|/browse\s+approve|/bounty\s+approve"
+    r")[!.\s]*$",
+    _re_approval.IGNORECASE,
+)
+_STANDALONE_APPROVE_RX = _re_approval.compile(
+    r"^(?:подтверждаю|подтвердить|отправляй|отправь|сдавай|сдай|approve|confirm)"
+    r"(?:\s+(?P<target>отправку|заявку|анкету|вакансию|патч|pr|баунти|всё|все|all|last|"
+    r"app_[A-Za-z0-9_-]{4,64}|cb_[A-Za-z0-9._-]{1,96}))?"
+    r"[!.\s]*$",
+    _re_approval.IGNORECASE,
+)
+_APPROVAL_MAX_AGE_S = 7 * 86400
+
+
+def _is_dead_ats_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    return ("?error=true" in low) or ("&error=true" in low) or low.endswith("/404")
+
+
+def _find_pending_approval_candidates(
+    workspace: _Path_approval,
+    now_ts: float | None = None,
+) -> list[tuple[float, str, str]]:
+    """Return pending (timestamp, kind['browse'|'bounty'], item_id) sorted oldest->newest."""
+    now = float(now_ts if now_ts is not None else time.time())
+    items: list[tuple[float, str, str]] = []
+
+    vault_path = workspace / "memory" / "browser_staged_tokens.json"
+    if vault_path.is_file():
+        with suppress(Exception):
+            vault = _json_approval.loads(vault_path.read_text(encoding="utf-8"))
+            if isinstance(vault, dict):
+                for aid, meta in vault.items():
+                    if not isinstance(meta, dict) or meta.get("submitted"):
+                        continue
+                    if _is_dead_ats_url(str(meta.get("url") or "")):
+                        continue
+                    if meta.get("staged_at"):
+                        ts = float(meta["staged_at"])
+                    elif meta.get("expires_at"):
+                        ts = max(0.0, float(meta["expires_at"]) - 1800.0)
+                    else:
+                        ts = now
+                    if (now - ts) <= _APPROVAL_MAX_AGE_S or float(meta.get("expires_at") or 0.0) > now:
+                        items.append((ts, "browse", str(aid)))
+
+    bounty_dir = workspace / "income" / "bounty_staged"
+    if bounty_dir.is_dir():
+        with suppress(Exception):
+            for rec_file in bounty_dir.glob("*.json"):
+                with suppress(Exception):
+                    rec = _json_approval.loads(rec_file.read_text(encoding="utf-8"))
+                    if isinstance(rec, dict) and str(rec.get("status") or "") == "PATCH_PACKAGED":
+                        bid = str(rec.get("id") or rec_file.stem)
+                        ts = float(rec_file.stat().st_mtime)
+                        if (now - ts) <= _APPROVAL_MAX_AGE_S:
+                            items.append((ts, "bounty", bid))
+
+    items.sort(key=lambda row: row[0])
+    return items
+
+
+def resolve_natural_approval(
+    workspace: _Path_approval,
+    raw_text: str,
+    *,
+    reply_to_text: str = "",
+    raw_user_text: str = "",
+    last_chat_user_ts: float = 0.0,
+    last_assistant_text: str = "",
+    now_ts: float | None = None,
+) -> tuple[str, str] | None:
+    """Resolve swipe-reply or natural-language approval ('подтверждаю') to ('browse'|'bounty', target).
+
+    Strict anti-hijack guarantees:
+      1. Swipe-reply on an ATS/Bounty card with short affirmative ('подтверждаю', 'да', 'ок', '👍', etc.)
+         ALWAYS resolves that exact card ID.
+      2. Explicit noun/ID ('подтверждаю анкету', 'подтверждаю патч', 'подтверждаю app_...', 'отправляй всё')
+         ALWAYS resolves that target category/ID.
+      3. Bare 'подтверждаю' / 'отправляй' / 'сдавай' resolves ONLY when a pending item exists AND either:
+         - the pending item was staged AFTER the user's last regular non-command chat message, OR
+         - the last assistant message directly referenced the staged card, OR
+         - no regular chat occurred for >= 15 min (and pending item is <= 24h old).
+      4. Multi-word conversational text (e.g. 'Да делай подтверждаю') ALWAYS returns None.
+    """
+    now = float(now_ts if now_ts is not None else time.time())
+    inferred_reply = ""
+    user_text = (raw_user_text or "").strip()
+    raw_clean = (raw_text or "").strip()
+
+    if not user_text:
+        if raw_clean.startswith("[Reply to") and "]\n" in raw_clean:
+            split_idx = raw_clean.rfind("]\n")
+            inferred_reply = raw_clean[: split_idx + 1]
+            user_text = raw_clean[split_idx + 2 :].strip()
+        else:
+            user_text = raw_clean
+
+    reply_ctx = (reply_to_text or inferred_reply or "").strip()
+
+    # Case 1: Swipe-reply directly on a staged ATS or Bounty card
+    if reply_ctx and _REPLY_SHORT_OK_RX.fullmatch(user_text):
+        m_ats = _REPLY_ATS_ID_RX.search(reply_ctx)
+        if m_ats:
+            return ("browse", m_ats.group(1))
+        m_bty = _REPLY_BOUNTY_ID_RX.search(reply_ctx)
+        if m_bty:
+            return ("bounty", m_bty.group(1))
+
+    # Case 2 & 3: Standalone explicit or bare confirmation
+    m = _STANDALONE_APPROVE_RX.fullmatch(user_text)
+    if not m:
+        return None
+
+    tgt = (m.group("target") or "").strip()
+    tgt_low = tgt.lower()
+
+    if tgt_low.startswith("app_"):
+        return ("browse", tgt)
+    if tgt_low.startswith("cb_"):
+        return ("bounty", tgt)
+
+    candidates = _find_pending_approval_candidates(workspace, now_ts=now)
+    if not candidates:
+        return None
+
+    ats_cands = [c for c in candidates if c[1] == "browse"]
+    bty_cands = [c for c in candidates if c[1] == "bounty"]
+
+    if tgt_low in ("всё", "все", "all"):
+        if ats_cands:
+            return ("browse", "all")
+        if bty_cands:
+            return ("bounty", bty_cands[-1][2])
+        return None
+    if tgt_low in ("заявку", "анкету", "вакансию"):
+        return ("browse", ats_cands[-1][2]) if ats_cands else None
+    if tgt_low in ("патч", "pr", "баунти"):
+        return ("bounty", bty_cands[-1][2]) if bty_cands else None
+
+    # Bare "подтверждаю" / "отправляй" / "подтверждаю отправку" / "подтверждаю last" -> anti-hijack guard
+    newest_ts, newest_kind, newest_id = candidates[-1]
+    asst = last_assistant_text or ""
+    assistant_referenced = (
+        (newest_id in asst)
+        or ("APPLICATION STAGED" in asst)
+        or ("PATCH PACKAGED" in asst)
+        or ("STAGE READY" in asst)
+        or ("BOUNTY PATCH READY" in asst)
+    )
+    allow_bare = (
+        last_chat_user_ts <= 0.0
+        or newest_ts >= (last_chat_user_ts - 5.0)
+        or assistant_referenced
+        or ((now - last_chat_user_ts) >= 900.0 and (now - newest_ts) <= 86400.0)
+    )
+    if not allow_bare:
+        return None
+    return (newest_kind, newest_id)
+
+
+async def execute_approval_target(workspace: _Path_approval, kind: str, target: str) -> str:
+    """Execute zero-token ATS or Bounty approval script and return formatted output."""
+    if kind == "browse":
+        script = workspace / "skills" / "stealth-browser" / "scripts" / "browser_ctl.py"
+        timeout_s = 240 if target == "all" else 150
+    elif kind == "bounty":
+        script = workspace / "skills" / "night-bounty" / "scripts" / "bounty_ctl.py"
+        timeout_s = 180
+    else:
+        return f"⚠️ Неизвестный тип подтверждения: `{kind}`"
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "python3",
+            str(script),
+            "approve",
+            target,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+        return (out.decode("utf-8", errors="replace").strip() or "✅ Выполнено.")[:3900]
+    except Exception as exc:
+        return f"⚠️ Ошибка при подтверждении `{target}`: {exc}"
+
+
+async def cmd_approve(ctx: CommandContext) -> OutboundMessage:
+    """Zero-token universal approval command (`/approve [id|last|all]`, alias `/ok`)."""
+    workspace = ctx.loop.workspace
+    raw = (ctx.args or "").strip()
+    meta = dict(ctx.msg.metadata or {})
+    reply_ctx = str(meta.get("reply_to_text") or "")
+
+    kind: str | None = None
+    target: str | None = None
+
+    if not raw or raw.lower() in ("last", "latest"):
+        if reply_ctx:
+            m_ats = _REPLY_ATS_ID_RX.search(reply_ctx)
+            m_bty = _REPLY_BOUNTY_ID_RX.search(reply_ctx)
+            if m_ats:
+                kind, target = "browse", m_ats.group(1)
+            elif m_bty:
+                kind, target = "bounty", m_bty.group(1)
+        if kind is None:
+            cands = _find_pending_approval_candidates(workspace)
+            if not cands:
+                return OutboundMessage(
+                    channel=ctx.msg.channel,
+                    chat_id=ctx.msg.chat_id,
+                    content="📭 Нет ожидающих подтверждения анкет или bounty-патчей.",
+                    metadata={**meta, "render_as": "text"},
+                )
+            _, kind, target = cands[-1]
+    elif raw.lower() in ("all", "всё", "все"):
+        kind, target = "browse", "all"
+    elif raw.lower().startswith("app_"):
+        kind, target = "browse", raw
+    elif raw.lower().startswith("cb_"):
+        kind, target = "bounty", raw
+    else:
+        return OutboundMessage(
+            channel=ctx.msg.channel,
+            chat_id=ctx.msg.chat_id,
+            content=(
+                "⚡ **Usage (`/approve` | 0 токенов):**\n"
+                "• `/approve` или просто слово **«подтверждаю»** — сдать самую свежую ожидающую анкету/патч\n"
+                "• Свайп-ответ **«подтверждаю» / «да» / «👍»** на карточку — сдать именно эту карточку\n"
+                "• `/approve app_XXXX` — сдать конкретную ATS-анкету (с авто-восстановлением сессии при 410)\n"
+                "• `/approve cb_XXXX` — форкнуть, запушить ветку и открыть PR на GitHub\n"
+                "• `/approve all` — сдать все ожидающие ATS-анкеты по очереди"
+            ),
+            metadata={**meta, "render_as": "text"},
+        )
+
+    assert kind is not None and target is not None
+    content = await execute_approval_target(workspace, kind, target)
+    return OutboundMessage(
+        channel=ctx.msg.channel,
+        chat_id=ctx.msg.chat_id,
+        content=content,
+        metadata={**meta, "render_as": "text"},
+    )
+
+
 def register_builtin_commands(router: CommandRouter) -> None:
     """Register the default set of slash commands."""
     router.priority("/stop", cmd_stop)
@@ -2761,7 +3030,7 @@ def register_builtin_commands(router: CommandRouter) -> None:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=90)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=180)
             content = out.decode("utf-8", errors="replace").strip() or "✅ Выполнено."
         except Exception as e:
             content = f"⚠️ Ошибка управления Aegis-Browser: {e}"
@@ -2786,7 +3055,7 @@ def register_builtin_commands(router: CommandRouter) -> None:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=150)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=180)
             content = out.decode("utf-8", errors="replace").strip() or "✅ Выполнено."
         except Exception as e:
             content = f"⚠️ Ошибка управления Night Harvester (/bounty): {e}"
@@ -2904,6 +3173,10 @@ def register_builtin_commands(router: CommandRouter) -> None:
 
     router.exact("/key", cmd_key)
     router.prefix("/key ", cmd_key)
+    router.exact("/approve", cmd_approve)
+    router.prefix("/approve ", cmd_approve)
+    router.exact("/ok", cmd_approve)
+    router.prefix("/ok ", cmd_approve)
     router.exact("/remember", cmd_remember)
     router.prefix("/remember ", cmd_remember)
     router.exact("/directives", cmd_remember)

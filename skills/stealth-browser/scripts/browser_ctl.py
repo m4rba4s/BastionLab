@@ -189,7 +189,7 @@ def _ensure_cv_uploaded() -> str:
     return target_name
 
 
-def _check_already_applied(url: str, company: str) -> dict[str, Any] | None:
+def _check_already_applied(url: str, company: str, role: str = "") -> dict[str, Any] | None:
     if not SENT_LOG_JSON.is_file():
         return None
     try:
@@ -198,38 +198,114 @@ def _check_already_applied(url: str, company: str) -> dict[str, Any] | None:
         return None
     norm_url = url.rstrip("/").lower()
     norm_comp = company.strip().lower()
+    norm_role = role.strip().lower()
     for row in entries:
         if not isinstance(row, dict):
             continue
         r_url = str(row.get("url") or row.get("to") or "").rstrip("/").lower()
         r_comp = str(row.get("company") or "").strip().lower()
+        r_role = str(row.get("role") or "").strip().lower()
         if norm_url and r_url == norm_url:
             return row
-        if norm_comp and len(norm_comp) > 2 and r_comp == norm_comp and norm_url in r_url:
-            return row
+        if norm_comp and len(norm_comp) > 2 and r_comp == norm_comp:
+            if norm_url and norm_url in r_url:
+                return row
+            if norm_role and len(norm_role) > 3 and r_role == norm_role:
+                return row
     return None
+
+
+def _is_dead_job_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    return ("?error=true" in low) or ("&error=true" in low) or low.endswith("/404")
+
+
+AUTOPILOT_JSON = WORKSPACE / "memory" / "ats_autopilot.json"
+_MAX_PENDING_AGE_S = 7 * 86400
+
+
+def _load_autopilot() -> dict[str, Any]:
+    if AUTOPILOT_JSON.is_file():
+        try:
+            d = json.loads(AUTOPILOT_JSON.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    # Enabled by default per operator directive: clean 100%-filled forms submit automatically;
+    # forms with missing/custom fields stay safely locked awaiting "подтверждаю" or /browse approve.
+    return {"auto_submit_clean": True}
+
+
+def _save_autopilot(cfg: dict[str, Any]) -> None:
+    AUTOPILOT_JSON.parent.mkdir(parents=True, exist_ok=True)
+    AUTOPILOT_JSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    AUTOPILOT_JSON.chmod(0o600)
+
+
+def _entry_staged_ts(meta: dict[str, Any], fallback_now: float) -> float:
+    if meta.get("staged_at"):
+        return float(meta["staged_at"])
+    if meta.get("expires_at"):
+        return max(0.0, float(meta["expires_at"]) - 1800.0)
+    return fallback_now
+
+
+def _pending_apps(vault: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    out: list[tuple[str, dict[str, Any]]] = []
+    for aid, meta in vault.items():
+        if not isinstance(meta, dict) or meta.get("submitted"):
+            continue
+        if _is_dead_job_url(str(meta.get("url") or "")):
+            continue
+        created = _entry_staged_ts(meta, now_ts)
+        # Keep unsubmitted entries actionable up to 7 days (Auto-Rehydrate recovers closed tabs!)
+        if (now_ts - created) <= _MAX_PENDING_AGE_S or float(meta.get("expires_at", 0)) > now_ts:
+            out.append((aid, meta))
+    return out
+
+
+def cmd_auto(mode: str = "status") -> int:
+    cfg = _load_autopilot()
+    m = (mode or "status").strip().lower()
+    if m in ("on", "1", "true", "enable", "вкл"):
+        cfg["auto_submit_clean"] = True
+        _save_autopilot(cfg)
+        print(
+            "🚀 **ATS Auto-Submit: 🟢 ВКЛЮЧЁН**\n"
+            "• Анкеты, где заполнены **100% обязательных полей** (0 missing/custom), сдаются автоматически сразу со скриншотом подтверждения.\n"
+            "• Анкеты с кастомными/незаполненными вопросами всё равно ждут твоего **«подтверждаю»** (с авто-восстановлением сессии)."
+        )
+        return 0
+    if m in ("off", "0", "false", "disable", "выкл"):
+        cfg["auto_submit_clean"] = False
+        _save_autopilot(cfg)
+        print("🔒 **ATS Auto-Submit: 🔴 ВЫКЛЮЧЕН** — все анкеты ждут твоего «подтверждаю» или `/browse approve <id>`.")
+        return 0
+    state = "🟢 ВКЛЮЧЁН (авто-отправка чистых анкет)" if cfg.get("auto_submit_clean", True) else "🔴 ВЫКЛЮЧЕН (ручной аппрув)"
+    print(f"⚙️ **ATS Auto-Submit**: {state}\n• Переключить: `/browse auto on` | `/browse auto off`")
+    return 0
 
 
 def cmd_status() -> int:
     code, data = _rpc("GET", "/health", timeout=8)
     vault = _load_token_vault()
-    now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
-    pending = [
-        (aid, meta)
-        for aid, meta in vault.items()
-        if not meta.get("submitted") and float(meta.get("expires_at", 0)) > now_ts
-    ]
+    pending = _pending_apps(vault)
+    ap_cfg = _load_autopilot()
     if code != 200 or not isinstance(data, dict):
         print(f"🔴 **[AEGIS-BROWSER | OFFLINE]** `{data}`")
         return 1
     awake = "🟢 AWAKE (Xvfb + Patchright)" if data.get("browser_awake") else "💤 HIBERNATED (Lazy Standby)"
     vnc = "🔓 ACTIVE" if data.get("vnc_active") else "🔒 OFF"
+    ap_txt = "🟢 ON (clean forms auto-submit)" if ap_cfg.get("auto_submit_clean", True) else "🔒 OFF (manual confirm)"
     print("🛡️ **[AEGIS-BROWSER SANDBOX | STATUS]**")
     print(f"• **Engine State**: {awake}")
     print(f"• **Container RAM (RSS)**: `{data.get('rss_mb', '?')} MB` / `3072 MB` (`shm: 2GB`)")
     print(f"• **Active Tabs**: `{data.get('active_tabs', 0)}` | **noVNC (`127.0.0.1:18797`)**: {vnc}")
-    print(f"• **Two-Phase Submit Lock**: `ENFORCED` (Pending approvals: `{len(pending)}`)")
-    for aid, meta in pending:
+    print(f"• **ATS Auto-Submit**: {ap_txt} | **Auto-Rehydrate (anti-410)**: `🟢 ON`")
+    print(f"• **Pending Approvals**: `{len(pending)}` (отправь **«подтверждаю»** или `/browse approve last`)")
+    for aid, meta in pending[-6:]:
         print(f"  - `{aid}` -> **{meta.get('role', '?')}** @ `{meta.get('company') or meta.get('url', '?')}` (`/browse approve {aid}`)")
     return 0
 
@@ -279,22 +355,27 @@ def cmd_shot(target: str, send_tg: bool = True) -> int:
     return 0
 
 
-def cmd_stage(url: str, company: str = "", role: str = "", note: str = "", session_id: str = "") -> int:
-    dup = _check_already_applied(url, company)
-    if dup:
-        print(f"⚠️ Дубликат! Заявка в эту вакансию/компанию уже отправлялась: `{json.dumps(dup, ensure_ascii=False)}`")
-        return 1
-
+def _fill_and_stage_live(
+    url: str,
+    *,
+    company: str = "",
+    role: str = "",
+    note: str = "",
+    session_id: str = "",
+) -> tuple[bool, dict[str, Any]]:
+    """Open URL, click Apply if needed, auto-fill ATS fields, upload CV, and call /v1/stage."""
     profile = json.loads(PROFILE_JSON.read_text(encoding="utf-8"))
     cv_name = _ensure_cv_uploaded()
     sid = session_id or f"job_{abs(hash(url)) % 100000}"
 
     code, opened = _rpc("POST", "/v1/open", {"url": url, "session_id": sid})
     if code != 200:
-        print(f"❌ Не удалось открыть вакансию (`HTTP {code}`): `{opened}`")
-        return 1
+        return False, {"error": f"Не удалось открыть вакансию (HTTP {code}): {opened}"}
 
-    # If landing page has an "Apply" link/button before the form inputs appear, click it once safely
+    if _is_dead_job_url(str(opened.get("url") or url)):
+        _rpc("POST", "/v1/close", {"session_id": sid, "save_cookies": False})
+        return False, {"error": f"Вакансия недоступна или закрыта (redirected to {opened.get('url')})", "dead_job": True}
+
     elements = opened.get("elements") or []
     has_inputs = any(e.get("tag") in ("input", "textarea") and e.get("type") not in ("search", "hidden") for e in elements)
     if not has_inputs:
@@ -312,8 +393,7 @@ def cmd_stage(url: str, company: str = "", role: str = "", note: str = "", sessi
     if actions:
         acode, ares = _rpc("POST", "/v1/act", {"session_id": sid, "actions": actions})
         if acode != 200:
-            print(f"❌ Ошибка при заполнении полей (`HTTP {acode}`): `{ares}`")
-            return 1
+            return False, {"error": f"Ошибка при заполнении полей (HTTP {acode}): {ares}"}
 
     scode, staged = _rpc("POST", "/v1/stage", {
         "session_id": sid,
@@ -321,81 +401,47 @@ def cmd_stage(url: str, company: str = "", role: str = "", note: str = "", sessi
         "role": role or opened.get("title", ""),
     })
     if scode != 200:
-        print(f"❌ Ошибка фиксации STAGE (`HTTP {scode}`): `{staged}`")
-        return 1
+        return False, {"error": f"Ошибка фиксации STAGE (HTTP {scode}): {staged}"}
 
     app_id = str(staged.get("app_id") or "")
     staged_url = str(staged.get("url") or "")
     approval_token = str(staged.get("approval_token") or "")
     shot_name = str(staged.get("screenshot_name") or f"stage_{app_id}.png")
     if not _APP_ID_RX.fullmatch(app_id):
-        print(f"⛔ [TRUST BOUNDARY BLOCK] Compromised browser returned invalid app_id: `{app_id[:40]}`")
-        return 1
+        return False, {"error": f"[TRUST BOUNDARY BLOCK] Compromised browser returned invalid app_id: {app_id[:40]}"}
     if not approval_token or len(approval_token) > 256:
-        print("⛔ [TRUST BOUNDARY BLOCK] Compromised browser returned invalid approval_token.")
-        return 1
+        return False, {"error": "[TRUST BOUNDARY BLOCK] Compromised browser returned invalid approval_token."}
     if not staged_url.startswith(("http://", "https://")) or any(c in staged_url for c in ("\r", "\n", "<", ">")):
-        print(f"⛔ [TRUST BOUNDARY BLOCK] Compromised browser returned unsafe stage URL: `{staged_url[:80]}`")
-        return 1
+        return False, {"error": f"[TRUST BOUNDARY BLOCK] Compromised browser returned unsafe stage URL: {staged_url[:80]}"}
     if ".." in shot_name or not _SHOT_NAME_RX.fullmatch(shot_name):
-        print(f"⛔ [TRUST BOUNDARY BLOCK] Compromised browser returned unsafe screenshot_name: `{shot_name[:80]}`")
-        return 1
+        return False, {"error": f"[TRUST BOUNDARY BLOCK] Compromised browser returned unsafe screenshot_name: {shot_name[:80]}"}
+    if _is_dead_job_url(staged_url):
+        _rpc("POST", "/v1/close", {"session_id": sid, "save_cookies": False})
+        return False, {"error": f"Вакансия закрыта или вернула ошибку: {staged_url}", "dead_job": True}
 
-    vault = _load_token_vault()
-    vault[app_id] = {
+    return True, {
+        "app_id": app_id,
         "approval_token": approval_token,
         "session_id": sid,
         "url": staged_url,
-        "company": str(staged.get("company") or ""),
-        "role": str(staged.get("role") or ""),
+        "company": str(staged.get("company") or company or ""),
+        "role": str(staged.get("role") or role or ""),
+        "note": note,
         "screenshot_name": shot_name,
-        "expires_at": datetime.datetime.now(datetime.timezone.utc).timestamp() + 1800,
-        "submitted": False,
+        "ats_engine": ats_engine,
+        "staged": staged,
+        "unanswered": unanswered,
     }
-    _save_token_vault(vault)
-
-    filled = staged.get("filled_fields") or {}
-    missing = staged.get("missing_required") or []
-    caption_lines = [
-        f"📝 [STAGE READY | {app_id}] ({ats_engine.upper()})",
-        f"• Role: {str(staged.get('role') or '')[:90]}",
-        f"• URL: {staged_url}",
-        f"• Filled ({len(filled)} fields): " + ", ".join(f"{k}={v}" for k, v in list(filled.items())[:8]),
-    ]
-    if missing or unanswered:
-        miss_names = missing or [u.get("label", "?") for u in unanswered]
-        caption_lines.append(f"⚠️ Needs check/custom answer: {', '.join(str(x) for x in miss_names[:6])}")
-    caption_lines.append(f"✅ Отправить: /browse approve {app_id} | ❌ Отмена: /browse cancel {app_id}")
-    caption = "\n".join(caption_lines)
-
-    tg_sent = _download_and_send_shot(staged.get("screenshot_name", ""), caption)
-
-    print(f"🎯 **[APPLICATION STAGED — LOCKED AWAITING APPROVAL: `{app_id}`]**")
-    print(f"• **ATS Engine**: `{ats_engine}` | **Session**: `{sid}` | **Telegram Screenshot Sent**: `{tg_sent}`")
-    print(f"• **URL**: `{staged['url']}`")
-    print(f"• **Filled Fields (`{len(filled)}`)**: `{json.dumps(filled, ensure_ascii=False)}`")
-    if unanswered or missing:
-        print(f"• **⚠️ Unanswered / Custom Required Fields**: `{json.dumps(unanswered or missing, ensure_ascii=False)}`")
-        print(f"  *(Можно дозаполнить через `browser_ctl.py act {sid} '[...]'` и пере-стейджить перед аппрувом)*")
-    print(f"\n👉 Для финальной отправки нажми/введи в Telegram: **`/browse approve {app_id}`** (или `/browse cancel {app_id}`).")
-    return 0
 
 
-def cmd_approve(app_id: str) -> int:
-    vault = _load_token_vault()
-    meta = vault.get(app_id)
-    if not meta:
-        print(f"❌ Заявка `{app_id}` не найдена в очереди ожидания.")
-        return 1
-    code, res = _rpc("POST", "/v1/submit", {"app_id": app_id, "approval_token": meta["approval_token"]}, timeout=45)
-    if code != 200:
-        print(f"❌ Отправка отклонена (`HTTP {code}`): `{res}`")
-        return 1
-
-    meta["submitted"] = True
-    _save_token_vault(vault)
-
-    # Record in unified income/sent_applications.json
+def _record_and_notify_submitted(
+    app_id: str,
+    meta: dict[str, Any],
+    res: dict[str, Any],
+    *,
+    auto_mode: bool = False,
+    rehydrated: bool = False,
+) -> None:
     entries = []
     if SENT_LOG_JSON.is_file():
         try:
@@ -409,17 +455,203 @@ def cmd_approve(app_id: str) -> int:
         "company": meta.get("company", ""),
         "channel": "aegis-browser-ats",
         "app_id": app_id,
+        "auto_submitted": auto_mode,
+        "rehydrated": rehydrated,
         "sent_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     })
     SENT_LOG_JSON.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    tag = "AUTO-SUBMITTED" if auto_mode else ("SUBMITTED (REHYDRATED)" if rehydrated else "SUBMITTED")
     _download_and_send_shot(
         res.get("screenshot_name", ""),
-        f"🚀 [SUBMITTED | {app_id}] {meta.get('role', '')} @ {meta.get('company', '')}\n{res.get('url', '')}",
+        f"🚀 [{tag} | {app_id}] {meta.get('role', '')} @ {meta.get('company', '')}\n{res.get('url', '')}",
     )
     _rpc("POST", "/v1/close", {"session_id": meta.get("session_id", ""), "save_cookies": True})
 
-    print(f"🚀 **[APPLICATION SUBMITTED | `{app_id}`]**")
+
+def cmd_stage(
+    url: str,
+    company: str = "",
+    role: str = "",
+    note: str = "",
+    session_id: str = "",
+    allow_auto_submit: bool = True,
+) -> int:
+    dup = _check_already_applied(url, company, role)
+    if dup:
+        print(f"⚠️ Дубликат! Заявка в эту вакансию/компанию уже отправлялась: `{json.dumps(dup, ensure_ascii=False)}`")
+        return 1
+
+    ok, info = _fill_and_stage_live(url, company=company, role=role, note=note, session_id=session_id)
+    if not ok:
+        print(f"❌ {info.get('error')}")
+        return 1
+
+    app_id = info["app_id"]
+    staged = info["staged"]
+    staged_url = info["url"]
+    sid = info["session_id"]
+    ats_engine = info["ats_engine"]
+    unanswered = info["unanswered"]
+    filled = staged.get("filled_fields") or {}
+    missing = staged.get("missing_required") or []
+    now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+
+    vault = _load_token_vault()
+    vault[app_id] = {
+        "approval_token": info["approval_token"],
+        "session_id": sid,
+        "url": staged_url,
+        "company": info["company"],
+        "role": info["role"],
+        "note": note,
+        "screenshot_name": info["screenshot_name"],
+        "staged_at": now_ts,
+        "expires_at": now_ts + _MAX_PENDING_AGE_S,
+        "submitted": False,
+    }
+    _save_token_vault(vault)
+
+    # Auto-Submit Autopilot: when enabled AND 100% of required fields are cleanly filled,
+    # submit immediately on the live open tab so zero 410 expiration can ever occur!
+    ap_enabled = allow_auto_submit and bool(_load_autopilot().get("auto_submit_clean", True))
+    is_clean_ready = bool(staged.get("submit_ref")) and (not missing) and (not unanswered) and bool(filled)
+    if ap_enabled and is_clean_ready:
+        sub_code, sub_res = _rpc(
+            "POST",
+            "/v1/submit",
+            {"app_id": app_id, "approval_token": info["approval_token"]},
+            timeout=45,
+        )
+        if sub_code == 200:
+            vault[app_id]["submitted"] = True
+            _save_token_vault(vault)
+            _record_and_notify_submitted(app_id, vault[app_id], sub_res, auto_mode=True)
+            print(f"🚀 **[APPLICATION AUTO-SUBMITTED | `{app_id}`]** (`{ats_engine.upper()}`)")
+            print(f"• **Role / Company**: `{info['role']}` @ `{info['company']}`")
+            print(f"• **Filled (`{len(filled)}` fields, 0 missing)** -> `{sub_res.get('url', staged_url)}`")
+            print("• **Logged to**: `income/sent_applications.json` (скриншот подтверждения отправлен в Telegram).")
+            return 0
+
+    caption_lines = [
+        f"📝 [STAGE READY | {app_id}] ({ats_engine.upper()})",
+        f"• Role: {info['role'][:90]}",
+        f"• URL: {staged_url}",
+        f"• Filled ({len(filled)} fields): " + ", ".join(f"{k}={v}" for k, v in list(filled.items())[:8]),
+    ]
+    if missing or unanswered:
+        miss_names = missing or [u.get("label", "?") for u in unanswered]
+        caption_lines.append(f"⚠️ Needs check/custom answer: {', '.join(str(x) for x in miss_names[:6])}")
+    caption_lines.append(f"✅ Ответь «подтверждаю» или /browse approve {app_id} | ❌ /browse cancel {app_id}")
+    caption = "\n".join(caption_lines)
+
+    tg_sent = _download_and_send_shot(info["screenshot_name"], caption)
+
+    print(f"🎯 **[APPLICATION STAGED — LOCKED AWAITING APPROVAL: `{app_id}`]**")
+    print(f"• **ATS Engine**: `{ats_engine}` | **Session**: `{sid}` | **Telegram Screenshot Sent**: `{tg_sent}`")
+    print(f"• **URL**: `{staged_url}`")
+    print(f"• **Filled Fields (`{len(filled)}`)**: `{json.dumps(filled, ensure_ascii=False)}`")
+    if unanswered or missing:
+        print(f"• **⚠️ Unanswered / Custom Required Fields**: `{json.dumps(unanswered or missing, ensure_ascii=False)}`")
+    print(f"\n👉 Просто ответь **«подтверждаю»** или введи **`/browse approve {app_id}`** (авто-восстановление сессии при 410 включено!).")
+    return 0
+
+
+def cmd_approve(app_id: str) -> int:
+    vault = _load_token_vault()
+    target = (app_id or "").strip()
+
+    if target.lower() in ("last", "latest", ""):
+        pending = _pending_apps(vault)
+        if not pending:
+            print("📭 Нет ожидающих подтверждения анкет в очереди.")
+            return 1
+        target = pending[-1][0]
+    elif target.lower() == "all":
+        pending = _pending_apps(vault)
+        if not pending:
+            print("📭 Нет ожидающих подтверждения анкет в очереди.")
+            return 0
+        ok_cnt = 0
+        for aid, _m in pending:
+            if cmd_approve(aid) == 0:
+                ok_cnt += 1
+        print(f"\n📊 Итого отправлено: `{ok_cnt}/{len(pending)}` анкет.")
+        return 0 if ok_cnt > 0 else 1
+
+    meta = vault.get(target)
+    if not meta:
+        print(f"❌ Заявка `{target}` не найдена в очереди ожидания.")
+        return 1
+    if meta.get("submitted"):
+        print(f"ℹ️ Заявка `{target}` уже была отправлена ранее (`{meta.get('role')}` @ `{meta.get('company')}`).")
+        return 0
+    dup = _check_already_applied(
+        str(meta.get("url") or ""),
+        str(meta.get("company") or ""),
+        str(meta.get("role") or ""),
+    )
+    if dup:
+        meta["submitted"] = True
+        meta["skipped_duplicate"] = True
+        vault[target] = meta
+        _save_token_vault(vault)
+        print(
+            f"ℹ️ Дубликат: заявка на `{meta.get('role')}` @ `{meta.get('company')}` уже отправлялась "
+            f"(`{dup.get('sent_at', '?')}`) — `{target}` помечена как закрытая, повторная отправка пропущена."
+        )
+        return 0
+
+    code, res = _rpc("POST", "/v1/submit", {"app_id": target, "approval_token": meta["approval_token"]}, timeout=45)
+    rehydrated = False
+
+    # Seamless Auto-Rehydrate on HTTP 410 (hibernated/closed tab or expired token) or 404 (container restarted)!
+    err_code = str(res.get("error") or "") if isinstance(res, dict) else ""
+    needs_rehydrate = (
+        (code == 410 and err_code in ("BROWSER_SESSION_CLOSED_RESTAGE_REQUIRED", "APPROVAL_TOKEN_EXPIRED"))
+        or (code == 404 and err_code == "STAGED_APP_NOT_FOUND")
+    )
+    if needs_rehydrate:
+        orig_url = str(meta.get("url") or "")
+        if not orig_url or _is_dead_job_url(orig_url):
+            vault.pop(target, None)
+            _save_token_vault(vault)
+            print(f"⚠️ Вакансия `{target}` ссылается на битый/закрытый URL (`{orig_url}`) — удалена из очереди.")
+            return 1
+
+        print(f"♻️ Сессия `{target}` уснула (`{err_code}`) — автоматически бужу Aegis-Browser, перезаполняю анкету и отправляю...")
+        ok_re, re_info = _fill_and_stage_live(
+            orig_url,
+            company=str(meta.get("company") or ""),
+            role=str(meta.get("role") or ""),
+            note=str(meta.get("note") or ""),
+        )
+        if not ok_re:
+            if re_info.get("dead_job"):
+                vault.pop(target, None)
+                _save_token_vault(vault)
+            print(f"❌ Не удалось авто-восстановить `{target}`: {re_info.get('error')}")
+            return 1
+
+        live_app_id = re_info["app_id"]
+        live_tok = re_info["approval_token"]
+        meta["session_id"] = re_info["session_id"]
+        meta["url"] = re_info["url"]
+        code, res = _rpc("POST", "/v1/submit", {"app_id": live_app_id, "approval_token": live_tok}, timeout=45)
+        rehydrated = True
+
+    if code != 200:
+        print(f"❌ Отправка отклонена (`HTTP {code}`): `{res}`")
+        return 1
+
+    meta["submitted"] = True
+    vault[target] = meta
+    _save_token_vault(vault)
+
+    _record_and_notify_submitted(target, meta, res, auto_mode=False, rehydrated=rehydrated)
+
+    tag = " (авто-восстановлено из спячки ♻️)" if rehydrated else ""
+    print(f"🚀 **[APPLICATION SUBMITTED | `{target}`]**{tag}")
     print(f"• **Role / Company**: `{meta.get('role')}` @ `{meta.get('company')}`")
     print(f"• **Final URL**: `{res.get('url')}`")
     print("• **Logged to**: `income/sent_applications.json` (скриншот подтверждения отправлен в Telegram).")
@@ -462,6 +694,8 @@ def main() -> int:
     sub = argv[0].lower()
     rest = argv[1:]
 
+    if sub == "auto":
+        return cmd_auto(rest[0] if rest else "status")
     if sub == "hunt":
         import subprocess as _sp
         res = _sp.run(["python3", str(SCRIPT_DIR / "ats_hunter.py"), *rest], text=True)
@@ -481,8 +715,16 @@ def main() -> int:
         p.add_argument("--role", default="")
         p.add_argument("--note", default="")
         p.add_argument("--session", default="")
+        p.add_argument("--no-auto", action="store_true")
         ns = p.parse_args(rest)
-        return cmd_stage(ns.url, company=ns.company, role=ns.role, note=ns.note, session_id=ns.session)
+        return cmd_stage(
+            ns.url,
+            company=ns.company,
+            role=ns.role,
+            note=ns.note,
+            session_id=ns.session,
+            allow_auto_submit=not ns.no_auto,
+        )
     if sub in ("preview", "shots"):
         vault = _load_token_vault()
         target_id = rest[0] if rest else (list(vault.keys())[-1] if vault else "")
@@ -497,8 +739,8 @@ def main() -> int:
         )
         print(f"📸 Скриншоты заявки `{target_id}` отправлены прямо в чат Telegram (`sent={ok}`).")
         return 0
-    if sub == "approve" and rest:
-        return cmd_approve(rest[0])
+    if sub == "approve":
+        return cmd_approve(rest[0] if rest else "last")
     if sub == "cancel" and rest:
         return cmd_cancel(rest[0])
     if sub == "vnc":
@@ -510,16 +752,14 @@ def main() -> int:
 
     print(
         "Доступные подкоманды `/browse` (`Aegis-Browser`):\n"
-        "• `/browse status` — статус антидетект-песочницы, RAM, вкладок и ожидающих подтверждения заявок\n"
-        "• `/browse hunt [keywords] [--auto-stage 1]` — найти живые remote вакансии на Greenhouse/Ashby/Lever (и сразу заполнить анкету)\n"
-        "• `/browse stage <job_url> [--company X --role Y]` — заполнить анкету вакансии + прикрепить CV и прислать фото-альбом в чат\n"
-        "• `/browse preview [app_id]` — повторно прислать чёткие скриншоты анкеты прямо в чат\n"
-        "• `/browse approve <app_id>` — подтвердить и нажать финальный Submit для подготовленной анкеты\n"
-        "• `/browse cancel <app_id>` — отменить подготовленную анкету и закрыть вкладку\n"
-        "• `/browse open <url>` — открыть сайт и получить чистый AX-Ref слепок\n"
-        "• `/browse shot <url>` — снять скриншот страницы в песочнице и прислать в Telegram\n"
-        "• `/browse vnc [on|off]` — включить/выключить noVNC (10 мин) для ручного логина или капчи\n"
-        "• `/browse hibernate` — усыпить Chromium и освободить RAM до ~38 МБ"
+        "• `/browse status` — статус песочницы, RAM, режима auto-submit и ожидающих заявок\n"
+        "• `/browse auto [on|off|status]` — авто-отправка 100% чистых анкет сразу без ожидания\n"
+        "• `/browse hunt [keywords] [--auto-stage 1]` — найти remote вакансии на Greenhouse/Ashby/Lever и заполнить/сдать\n"
+        "• `/browse stage <job_url> [--company X --role Y] [--no-auto]` — заполнить анкету + CV\n"
+        "• `/browse preview [app_id]` — повторно прислать скриншот анкеты в чат\n"
+        "• `/browse approve [app_id|last|all]` — подтвердить и сдать (с авто-восстановлением уснувшей вкладки!)\n"
+        "• `/browse cancel <app_id>` — отменить анкету и закрыть вкладку\n"
+        "• `/browse open <url>` / `/browse shot <url>` / `/browse vnc [on|off]` / `/browse hibernate`"
     )
     return 0
 

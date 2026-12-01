@@ -1922,6 +1922,55 @@ class AgentLoop:
         if cmd_ctx.raw.lower() == "/compact":
             # Compaction reports through events, not an archiveable command reply.
             return True
+        if result is None and is_user_turn:
+            try:
+                from datetime import datetime as _dt_ap
+                from nanobot.command.builtin import (
+                    execute_approval_target,
+                    resolve_natural_approval,
+                )
+
+                meta = dict(ctx.msg.metadata or {})
+                last_chat_user_ts = 0.0
+                last_assistant_text = ""
+                for prev in reversed(session.messages):
+                    if not isinstance(prev, dict):
+                        continue
+                    role = prev.get("role")
+                    if not last_assistant_text and role == "assistant":
+                        c = prev.get("content")
+                        if isinstance(c, str) and c.strip():
+                            last_assistant_text = c[:1200]
+                    if last_chat_user_ts <= 0.0 and role == "user" and not prev.get("_command"):
+                        ts_raw = prev.get("timestamp")
+                        if isinstance(ts_raw, str) and ts_raw:
+                            try:
+                                last_chat_user_ts = _dt_ap.fromisoformat(ts_raw).timestamp()
+                            except Exception:
+                                pass
+                    if last_chat_user_ts > 0.0 and last_assistant_text:
+                        break
+
+                resolved = resolve_natural_approval(
+                    self.workspace,
+                    raw,
+                    reply_to_text=str(meta.get("reply_to_text") or ""),
+                    raw_user_text=str(meta.get("raw_user_text") or ""),
+                    last_chat_user_ts=last_chat_user_ts,
+                    last_assistant_text=last_assistant_text,
+                )
+                if resolved is not None:
+                    ap_kind, ap_target = resolved
+                    logger.info("Zero-token natural approval matched: {} -> {}", ap_kind, ap_target)
+                    ap_out = await execute_approval_target(self.workspace, ap_kind, ap_target)
+                    result = OutboundMessage(
+                        channel=ctx.msg.channel,
+                        chat_id=ctx.msg.chat_id,
+                        content=ap_out,
+                        metadata={**meta, "render_as": "text"},
+                    )
+            except Exception:
+                logger.exception("Natural approval resolution failed; falling back to LLM")
         if result is not None:
             ctx.outbound = result
             # Shortcut commands skip BUILD and SAVE, so we must persist the

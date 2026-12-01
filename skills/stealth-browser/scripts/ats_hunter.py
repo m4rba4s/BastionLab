@@ -327,7 +327,9 @@ def main() -> int:
                 timeout=90,
             )
             print(res.stdout.strip())
-            if res.returncode == 0 and "APPLICATION STAGED" in res.stdout:
+            if res.returncode == 0 and (
+                "APPLICATION STAGED" in res.stdout or "APPLICATION AUTO-SUBMITTED" in res.stdout
+            ):
                 staged_ok += 1
     else:
         print("\n💡 Подготовить анкету со скриншотом в Telegram: `/browse stage <url>` или `/browse hunt --auto-stage 1`")

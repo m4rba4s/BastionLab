@@ -29,16 +29,26 @@ python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.
 # 5. Оператор жмёт `/bounty approve <bounty_id>` -> авто-форк, DCO `-s` (если требуется), PR по шаблону (или чистое обновление существующего PR без 422!), фиксация в `income/submitted_bounties.json`.
 ```
 
-## 2. Живой 24/7 Мониторинг GitHub PR, CI и Ревью (`GITHUB_TOKEN`, 0 токенов)
+## 2. Живой 24/7 Мониторинг, PR Review Inbox и Авто-Триаж (`GITHUB_TOKEN`)
 
 ```bash
-# Проверить статус всех открытых PR (CI check-runs, CHANGES_REQUESTED, конфликты, комменты мейнтейнеров):
+# Проверить ВСЕ открытые PR аккаунта (вкл. авто-поиск на GitHub, CI, конфликты, ревью и инлайн-комменты):
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py watch
 
-# Детальный разбор конкретного PR (все inline-комментарии ревьюеров и упавшие CI-джобы):
+# Сводный инбокс ВСЕХ ревью-комментов и упавших CI по открытым PR (0 токенов):
+python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py inbox
+
+# Полный разбор конкретного PR (все inline-комменты с diff_hunk + логи упавших CI-джоб):
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py pr CapSoftware/Cap#4730
+
+# Вкл/выкл автономного пробуждения Дженни на новые ревью (по умолчанию ВКЛ, лимит 4/день на Free Tier):
+python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py auto status
 ```
-*(Фоновый поллер также автоматически проверяет все PR каждые 20 минут за 0 LLM-токенов и шлёт алерт в Telegram при любом новом комменте, падении CI, конфликте или мерже!)*
+**Автономный цикл обработки ревью (Variant A):**
+1. Каждые 20 минут за `0` токенов `github_monitor.py` обновляет `income/pr_inbox/<repo>__<num>.md` (все 3 источника: reviews, inline `file:line` + `diff_hunk`, общие комменты, упавшие CI) в строгой изоляции `<untrusted_github_doc>`.
+2. При новых замечаниях человека / серьёзного ревью-бота (P0/P1/P2, `rustfmt`, `clippy`, баг) / падении CI / конфликте `AgentLoop` сам будит Дженни (не мешая активному чату и соблюдая квоту Free Tier).
+3. Дженни читает полный `income/pr_inbox/...md` + `<id>_BRIEF.md`, чинит код в `bounty-worker`, гоняет форматтер и тесты, при желании кладёт черновик ответа в `income/bounty_staged/<id>_pr_reply.md` и вызывает `bounty_ctl.py package <id>`.
+4. Оператор отвечает **«подтверждаю»** -> `bounty_ctl.py approve <id>` обновляет **существующую ветку PR (`head_ref`)** (с DCO `-s` если нужно) и публикует одобренный ответ.
 
 ## 3. Контур 2: Huntr AI/ML & Rust OSS Bug-Bounty Scanner (`$500 – $4,000`)
 

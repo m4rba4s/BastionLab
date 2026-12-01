@@ -117,6 +117,27 @@
       "reasoningEffort": "low",
       "maxTokens": 65536,
       "contextWindowTokens": 131072
+    },
+    "emergency_fallback_3": {
+      "provider": "gemini",
+      "model": "gemini-3.1-flash-lite",
+      "reasoningEffort": "low",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "emergency_fallback_4": {
+      "provider": "gemini",
+      "model": "gemini-3.1-flash-lite-preview",
+      "reasoningEffort": "low",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "emergency_fallback_5": {
+      "provider": "gemini",
+      "model": "gemini-3.8-flash",
+      "reasoningEffort": "low",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
     }
   },
   "agents": {
@@ -131,7 +152,10 @@
         "neon_low",
         "carbon_low",
         "emergency_fallback",
-        "emergency_fallback_2"
+        "emergency_fallback_2",
+        "emergency_fallback_3",
+        "emergency_fallback_4",
+        "emergency_fallback_5"
       ],
       "dream": {
         "enabled": true,

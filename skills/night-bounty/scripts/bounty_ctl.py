@@ -307,12 +307,19 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
 
     ci_hint = ", ".join((rules.get("ci_commands") or [])[:3]) or "n/a"
     dco_flag = "YES (-s)" if rules.get("dco_required") else "no"
+    reply_draft_path = STAGED_DIR / f"{bounty_id}_pr_reply.md"
+    reply_line = ""
+    if reply_draft_path.is_file():
+        r_snip = reply_draft_path.read_text(encoding="utf-8", errors="ignore").strip().replace("\n", " ")[:140]
+        if r_snip:
+            reply_line = f"• PR Reply Draft: {r_snip}\n"
     caption = (
         f"💎 [BOUNTY PATCH READY | {bounty_id}]\n"
         f"• Reward: ${rec.get('usd', '?')} | Repo: {rec.get('repo')}#{rec.get('issue_number')}\n"
         f"• Compliance: DCO={dco_flag} | PR-Tpl={bool(rules.get('has_pr_template'))} | CI: {ci_hint[:90]}\n"
         f"• Summary: {rec['summary'][:160]}\n"
-        f"✅ Подтвердить: /bounty approve {bounty_id} | ❌ Отмена: /bounty cancel {bounty_id}"
+        f"{reply_line}"
+        f"✅ Ответь «подтверждаю» или /bounty approve {bounty_id} | ❌ /bounty cancel {bounty_id}"
     )
     tg_ok = False
     if send_telegram_file is not None:
@@ -325,8 +332,29 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
     print(f"📦 **[PATCH PACKAGED & LOCKED FOR APPROVAL | `{bounty_id}`]**")
     print(f"• **Patch File**: `{patch_path}` (`{len(diff_txt)} bytes`, sent to Telegram: `{tg_ok}`)")
     print(f"• **Compliance Gate**: `DCO={dco_flag}` | `CLA={bool(rules.get('cla_required'))}` | `CI={ci_hint}`")
-    print(f"👉 Подтверди отправку командой **`/bounty approve {bounty_id}`**.")
+    if reply_line:
+        print(f"• **Planned PR Reply**: `{reply_draft_path}` (будет опубликован только после твоего «подтверждаю»)")
+    print(f"👉 Просто ответь **«подтверждаю»** или введи **`/bounty approve {bounty_id}`**.")
     return 0
+
+
+def _resolve_existing_pr_head_ref(bounty_id: str, rec: dict[str, Any]) -> str:
+    """Resolve exact head_ref branch name of an existing open PR (prevents creating duplicate branches)."""
+    if rec.get("head_ref"):
+        return str(rec["head_ref"]).strip()
+    mon_path = WORKSPACE / "income" / "pr_monitor_state.json"
+    if mon_path.is_file():
+        mon = _read_json(mon_path, {})
+        prs = mon.get("prs") if isinstance(mon, dict) else {}
+        if isinstance(prs, dict):
+            pr_url = str(rec.get("pr_url") or "")
+            for _k, info in prs.items():
+                if not isinstance(info, dict):
+                    continue
+                if info.get("id") == bounty_id or (pr_url and info.get("pr_url") == pr_url):
+                    if info.get("head_ref"):
+                        return str(info["head_ref"]).strip()
+    return f"fix-issue-{rec['issue_number']}"
 
 
 def cmd_approve(bounty_id: str) -> int:
@@ -423,7 +451,7 @@ def cmd_approve(bounty_id: str) -> int:
         fork_owner = fork_data["owner"]["login"]
         fork_clone = f"https://github.com/{fork_owner}/{fork_data['name']}.git"
         default_branch = fork_data.get("default_branch", "main")
-        branch_name = f"fix-issue-{rec['issue_number']}"
+        branch_name = _resolve_existing_pr_head_ref(bounty_id, rec)
         basic_b64 = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
         git_env = {
             **os.environ,
@@ -448,6 +476,7 @@ def cmd_approve(bounty_id: str) -> int:
 
         # Check if an open PR already exists for this branch (clean update instead of HTTP 422!)
         existing_pr_url = ""
+        existing_pr_num = 0
         try:
             q_head = urllib.parse.quote(f"{fork_owner}:{branch_name}")
             req_chk = urllib.request.Request(
@@ -458,15 +487,37 @@ def cmd_approve(bounty_id: str) -> int:
                 open_prs = json.loads(rchk.read().decode("utf-8"))
                 if isinstance(open_prs, list) and open_prs:
                     existing_pr_url = str(open_prs[0].get("html_url") or "")
+                    existing_pr_num = int(open_prs[0].get("number") or 0)
         except Exception:
             existing_pr_url = ""
 
         if existing_pr_url:
             rec["status"] = "SUBMITTED_PR"
             rec["pr_url"] = existing_pr_url
+            rec["head_ref"] = branch_name
             rec_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
             _record_submitted_bounty(rec)
-            print(f"🔄 **[СУЩЕСТВУЮЩИЙ PR ОБНОВЛЁН | `${rec.get('usd')}`]** -> {existing_pr_url}")
+
+            # Post optional operator-approved PR review reply comment if staged alongside the patch
+            reply_posted = False
+            reply_draft_path = STAGED_DIR / f"{bounty_id}_pr_reply.md"
+            if existing_pr_num and reply_draft_path.is_file():
+                reply_body = reply_draft_path.read_text(encoding="utf-8", errors="ignore").strip()
+                if reply_body:
+                    try:
+                        req_cmt = urllib.request.Request(
+                            f"https://api.github.com/repos/{repo_slug}/issues/{existing_pr_num}/comments",
+                            data=json.dumps({"body": reply_body[:4000]}).encode("utf-8"),
+                            headers=headers,
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req_cmt, timeout=15):
+                            reply_posted = True
+                        reply_draft_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            reply_tag = " (+ ответ мейнтейнеру опубликован 💬)" if reply_posted else ""
+            print(f"🔄 **[СУЩЕСТВУЮЩИЙ PR ОБНОВЛЁН | `${rec.get('usd')}` | `{branch_name}`]**{reply_tag} -> {existing_pr_url}")
             return 0
 
         # Build compliant PR body (custom body file > structured summary + optional Algora /claim)
@@ -502,6 +553,7 @@ def cmd_approve(bounty_id: str) -> int:
 
         rec["status"] = "SUBMITTED_PR"
         rec["pr_url"] = pr_res.get("html_url")
+        rec["head_ref"] = branch_name
         rec_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
         _record_submitted_bounty(rec)
         print(f"🚀 **[PR ОТКРЫТ НА GITHUB | `${rec.get('usd')}`]** -> {pr_res.get('html_url')}")
@@ -527,7 +579,47 @@ def cmd_cancel(bounty_id: str) -> int:
         rec_path.unlink(missing_ok=True)
     (STAGED_DIR / f"{bounty_id}.patch").unlink(missing_ok=True)
     (STAGED_DIR / f"{bounty_id}_BRIEF.md").unlink(missing_ok=True)
+    (STAGED_DIR / f"{bounty_id}_pr_reply.md").unlink(missing_ok=True)
     print(f"🗑️ Задача `{bounty_id}` отменена, временная песочница удалена.")
+    return 0
+
+
+AUTOPILOT_JSON = WORKSPACE / "memory" / "bounty_autopilot.json"
+
+
+def cmd_auto(mode: str = "status") -> int:
+    cfg = _read_json(AUTOPILOT_JSON, {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cfg.setdefault("auto_triage_pr_reviews", True)
+    cfg.setdefault("max_free_tier_wakes_per_day", 4)
+    m = (mode or "status").strip().lower()
+    if m in ("on", "1", "true", "enable", "вкл"):
+        cfg["auto_triage_pr_reviews"] = True
+        AUTOPILOT_JSON.parent.mkdir(parents=True, exist_ok=True)
+        AUTOPILOT_JSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(AUTOPILOT_JSON, 0o600)
+        print(
+            "🤖 **PR Review Auto-Triage: 🟢 ВКЛЮЧЁН**\n"
+            "• При новых ревью/инлайн-комментах или падении CI Дженни сама просыпается, читает полный инбокс, чинит в `bounty-worker` и приносит патч под твоё «подтверждаю».\n"
+            f"• Лимит пробуждений на Free Tier: `{cfg['max_free_tier_wakes_per_day']}/день` (на Paid Tier — без лимита)."
+        )
+        return 0
+    if m in ("off", "0", "false", "disable", "выкл"):
+        cfg["auto_triage_pr_reviews"] = False
+        AUTOPILOT_JSON.parent.mkdir(parents=True, exist_ok=True)
+        AUTOPILOT_JSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(AUTOPILOT_JSON, 0o600)
+        print("🔒 **PR Review Auto-Triage: 🔴 ВЫКЛЮЧЕН** — 0-токенный мониторинг и Telegram-алерты продолжают работать, но Дженни ждёт твоей команды.")
+        return 0
+    state = "🟢 ВКЛЮЧЁН (авто-разбор ревью + фикс под «подтверждаю»)" if cfg.get("auto_triage_pr_reviews", True) else "🔴 ВЫКЛЮЧЕН (только 0-токенные алерты)"
+    wakes = int(cfg.get("wakes_today") or 0)
+    cap = int(cfg.get("max_free_tier_wakes_per_day") or 4)
+    print(
+        f"⚙️ **PR Review Auto-Triage**: {state}\n"
+        f"• Пробуждений сегодня (UTC): `{wakes}` (Free-Tier лимит: `{cap}/день`)\n"
+        "• Переключить: `/bounty auto on` | `/bounty auto off`"
+    )
     return 0
 
 
@@ -574,6 +666,12 @@ def main() -> int:
     if sub in ("watch", "monitor", "prs"):
         return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "check", *rest]).returncode
 
+    if sub in ("inbox", "reviews", "comments"):
+        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "inbox"]).returncode
+
+    if sub == "auto":
+        return cmd_auto(rest[0] if rest else "status")
+
     if sub == "pr" and rest:
         return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "pr", rest[0]]).returncode
 
@@ -593,15 +691,16 @@ def main() -> int:
     print(
         "Доступные подкоманды `/bounty` (`Night Harvester`):\n"
         "• `/bounty status` — сводка обоих контуров (живые $$$ код-баунти + очередь на аппрув + сданные PR)\n"
-        "• `/bounty watch` — живой мониторинг всех открытых PR на GitHub (CI check-runs, CHANGES_REQUESTED, конфликты, комменты)\n"
-        "• `/bounty pr <owner/repo#num>` — детальный разбор ревью-комментов и упавших CI-джоб конкретного PR\n"
+        "• `/bounty watch` — живой мониторинг ВСЕХ открытых PR на GitHub (включая авто-поиск по аккаунту)\n"
+        "• `/bounty inbox` — сводный инбокс ВСЕХ ревью-комментов и упавших CI по открытым PR (`0` токенов)\n"
+        "• `/bounty pr <owner/repo#num>` — полный разбор ревью, инлайн-комментов с `diff_hunk` и CI-ошибок\n"
+        "• `/bounty auto [on|off|status]` — авто-пробуждение Дженни на новые ревью (фикс в песочнице -> «подтверждаю»)\n"
         "• `/bounty code [rust|python|go|c++]` — найти свежие платные задачи GitHub/Algora без чужих PR\n"
         "• `/bounty stage <номер_или_url>` — Worker-First клон в `bounty-builder-sandbox` + авто-генерация `BRIEF.md`\n"
         "• `/bounty brief <id> [--refresh]` — обязательная документация, PR-шаблон, DCO/CLA, CI-команды и комменты issue\n"
         "• `/bounty package <id> [описание]` — упаковать diff в `.patch` (с проверкой compliance & poison-guard)\n"
-        "• `/bounty approve <id>` / `/bounty cancel <id>` — открыть/обновить PR (с DCO `-s`) / отменить\n"
-        "• `/bounty bug [owner/repo]` — AST + AI-Sink баг-баунти сканер по целям Huntr/OSS\n"
-        "• `/bounty sweep` — полный двойной прогон обоих контуров разом (`0` токенов)"
+        "• `/bounty approve <id>` / «подтверждаю» — открыть или обновить существующий PR (с DCO `-s` и опциональным ответом)\n"
+        "• `/bounty cancel <id>` / `/bounty bug [owner/repo]` / `/bounty sweep`"
     )
     return 0
 

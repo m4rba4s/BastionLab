@@ -36,6 +36,12 @@ from typing import Any
 
 from aiohttp import web
 
+from proxy_tap import (
+    ApiCartographer,
+    PassiveOwaspLinter,
+    ProxyWorkbench,
+    build_har_export,
+)
 from stealth_human import (
     detect_outbound_timezone,
     dismiss_cookie_banners,
@@ -446,8 +452,8 @@ class BrowserManager:
                     return
                 await route.continue_()
 
-            async def _verify_post_connect_ip(response: Any) -> None:
-                """Defeat TTL=0 DNS-Rebinding TOCTOU by inspecting actual connected peer IP."""
+            async def _on_page_response(response: Any) -> None:
+                """Defeat TTL=0 DNS-Rebinding TOCTOU first, then passively tap strictly in-scope flows."""
                 try:
                     addr_info = await response.server_addr()
                     if addr_info and addr_info.get("ipAddress"):
@@ -455,11 +461,13 @@ class BrowserManager:
                         if _is_ip_blocked(peer_ip):
                             sess.ssrf_aborts.append(f"SSRF_BLOCKED: post-connect DNS rebinding to {peer_ip}")
                             await sess.page.goto("about:blank")
+                            return
                 except Exception:
                     pass
+                await PROXY_WORKBENCH.capture_playwright_response(session_id, response)
 
             await context.route("**/*", _intercept_route)
-            page.on("response", lambda resp: asyncio.create_task(_verify_post_connect_ip(resp)))
+            page.on("response", lambda resp: asyncio.create_task(_on_page_response(resp)))
             self._sessions[session_id] = sess
             return sess
 
@@ -580,6 +588,7 @@ class BrowserManager:
 
 
 MANAGER = BrowserManager()
+PROXY_WORKBENCH = ProxyWorkbench(STATE_DIR)
 
 
 @web.middleware
@@ -595,6 +604,7 @@ async def auth_middleware(request: web.Request, handler: Any) -> web.StreamRespo
 
 
 async def handle_health(_request: web.Request) -> web.Response:
+    st = PROXY_WORKBENCH.status_report()
     return web.json_response({
         "status": "ok",
         "service": "aegis-browser",
@@ -603,6 +613,8 @@ async def handle_health(_request: web.Request) -> web.Response:
         "max_tabs": MAX_TABS,
         "vnc_active": MANAGER.vnc_active(),
         "rss_mb": _rss_mb(),
+        "proxy_flows": st["store"]["total_flows"],
+        "proxy_scope_rules": len(st["scope"]["allowlist"]),
     })
 
 
@@ -1032,6 +1044,171 @@ async def handle_selftest(request: web.Request) -> web.Response:
         return web.json_response(distilled)
 
 
+async def handle_proxy_status(_request: web.Request) -> web.Response:
+    rep = await asyncio.to_thread(PROXY_WORKBENCH.status_report)
+    rep["browser_awake"] = MANAGER.is_awake()
+    rep["rss_mb"] = _rss_mb()
+    return web.json_response(rep)
+
+
+async def handle_proxy_scope_get(_request: web.Request) -> web.Response:
+    return web.json_response(PROXY_WORKBENCH.scope.snapshot())
+
+
+async def handle_proxy_scope_post(request: web.Request) -> web.Response:
+    body = await request.json()
+    action = str(body.get("action") or "").strip().lower()
+    if action == "add":
+        pat = str(body.get("pattern") or "").strip()
+        ok, detail = PROXY_WORKBENCH.scope.add(pat)
+        if not ok:
+            return web.json_response({"error": "INVALID_SCOPE_PATTERN", "detail": detail}, status=400)
+        return web.json_response({"added": detail, "scope": PROXY_WORKBENCH.scope.snapshot()})
+    if action == "remove":
+        pat = str(body.get("pattern") or "").strip()
+        ok, detail = PROXY_WORKBENCH.scope.remove(pat)
+        if not ok:
+            return web.json_response({"error": "SCOPE_NOT_FOUND", "detail": detail}, status=404)
+        return web.json_response({"removed": detail, "scope": PROXY_WORKBENCH.scope.snapshot()})
+    if action == "clear":
+        PROXY_WORKBENCH.scope.clear()
+        return web.json_response({"cleared": True, "scope": PROXY_WORKBENCH.scope.snapshot()})
+    if action == "set_rps":
+        try:
+            val = float(body.get("max_rps", 2.0))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "INVALID_RPS"}, status=400)
+        applied = PROXY_WORKBENCH.scope.set_max_rps(val)
+        return web.json_response({"max_rps": applied, "scope": PROXY_WORKBENCH.scope.snapshot()})
+    if action == "toggle":
+        PROXY_WORKBENCH.scope.set_enabled(bool(body.get("enabled", True)))
+        return web.json_response({"scope": PROXY_WORKBENCH.scope.snapshot()})
+    return web.json_response({"error": f"UNKNOWN_ACTION: {action}"}, status=400)
+
+
+async def handle_proxy_open(request: web.Request) -> web.Response:
+    """Strictly in-scope passive capture navigation enforcing ScopeGuard + RPS + SSRF Guard."""
+    body = await request.json()
+    url = str(body.get("url") or "").strip()
+    session_id = str(body.get("session_id") or "inspector").strip()
+    profile = str(body.get("profile") or "inspector").strip()
+    wait_until = str(body.get("wait_until") or "load").strip()
+
+    if not PROXY_WORKBENCH.scope.is_in_scope(url):
+        return web.json_response(
+            {
+                "error": "OUT_OF_SCOPE",
+                "detail": "URL is not in authorized ScopeGuard allowlist. Add it via /proxy scope add <domain> first.",
+                "scope": PROXY_WORKBENCH.scope.snapshot(),
+            },
+            status=403,
+        )
+
+    host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    allowed, retry_after = PROXY_WORKBENCH.scope.check_rate_limit(host)
+    if not allowed:
+        return web.json_response(
+            {
+                "error": "SCOPE_RATE_LIMITED",
+                "detail": f"Per-host RPS cap exceeded for '{host}'. Retry after {retry_after}s.",
+                "retry_after_s": retry_after,
+            },
+            status=429,
+        )
+
+    ok, reason = await asyncio.to_thread(validate_public_url, url)
+    if not ok:
+        return web.json_response({"error": "SSRF_BLOCKED", "detail": reason}, status=403)
+
+    before_total = PROXY_WORKBENCH.store.stats()["total_flows"]
+    sess = await MANAGER.get_or_create_session(session_id, profile=profile)
+    async with sess.op_lock:
+        sess.ssrf_aborts.clear()
+        try:
+            await sess.page.goto(url, wait_until=wait_until, timeout=30000)
+        except Exception as exc:
+            if sess.ssrf_aborts:
+                return web.json_response({"error": "SSRF_BLOCKED", "detail": sess.ssrf_aborts[-1]}, status=403)
+            return web.json_response({"error": "NAVIGATION_FAILED", "detail": str(exc)}, status=502)
+
+        if sess.ssrf_aborts and sess.page.url in ("about:blank", "chrome-error://chromewebdata/"):
+            return web.json_response({"error": "SSRF_BLOCKED", "detail": sess.ssrf_aborts[-1]}, status=403)
+
+        # Allow in-flight passive XHR/fetch/JS response tasks to flush into SQLite
+        await asyncio.sleep(0.8)
+        data = await MANAGER.distill_session(sess, max_chars=int(body.get("max_chars") or 4800))
+        after_total = PROXY_WORKBENCH.store.stats()["total_flows"]
+        data["captured_delta"] = max(0, after_total - before_total)
+        data["total_flows"] = after_total
+        return web.json_response(data)
+
+
+async def handle_proxy_flows(request: web.Request) -> web.Response:
+    host = request.query.get("host", "").strip() or None
+    method = request.query.get("method", "").strip() or None
+    raw_status = request.query.get("status", "").strip()
+    status_i = int(raw_status) if raw_status.isdigit() else None
+    limit = int(request.query.get("limit", "40"))
+    flows = await asyncio.to_thread(
+        PROXY_WORKBENCH.store.list_flows,
+        host=host,
+        method=method,
+        status=status_i,
+        limit=limit,
+    )
+    return web.json_response({"count": len(flows), "flows": flows})
+
+
+async def handle_proxy_flow_detail(request: web.Request) -> web.Response:
+    raw_id = request.match_info.get("flow_id", "")
+    if not raw_id.isdigit():
+        return web.json_response({"error": "INVALID_FLOW_ID"}, status=400)
+    flow = await asyncio.to_thread(PROXY_WORKBENCH.store.get_flow, int(raw_id))
+    if flow is None:
+        return web.json_response({"error": "FLOW_NOT_FOUND"}, status=404)
+    return web.json_response(flow)
+
+
+async def handle_proxy_api_map(request: web.Request) -> web.Response:
+    host = request.query.get("host", "").strip() or None
+    flows = await asyncio.to_thread(PROXY_WORKBENCH.store.iter_full_flows, host=host, limit=600)
+    api_map = await asyncio.to_thread(ApiCartographer.build_api_map, flows)
+    api_map["scanned_flows"] = len(flows)
+    return web.json_response(api_map)
+
+
+async def handle_proxy_lint(request: web.Request) -> web.Response:
+    host = request.query.get("host", "").strip() or None
+    min_sev = request.query.get("min_severity", "low").strip().lower()
+    flows = await asyncio.to_thread(PROXY_WORKBENCH.store.iter_full_flows, host=host, limit=600)
+    findings = await asyncio.to_thread(PassiveOwaspLinter.audit, flows, min_severity=min_sev)
+    return web.json_response({
+        "scanned_flows": len(flows),
+        "finding_count": len(findings),
+        "findings": findings[:120],
+    })
+
+
+async def handle_proxy_js_endpoints(request: web.Request) -> web.Response:
+    host = request.query.get("host", "").strip() or None
+    flows = await asyncio.to_thread(PROXY_WORKBENCH.store.iter_full_flows, host=host, limit=600)
+    res = await asyncio.to_thread(ApiCartographer.extract_js_endpoints, flows)
+    return web.json_response(res)
+
+
+async def handle_proxy_export_har(request: web.Request) -> web.Response:
+    host = request.query.get("host", "").strip() or None
+    limit = max(1, min(300, int(request.query.get("limit", "200"))))
+    flows = await asyncio.to_thread(PROXY_WORKBENCH.store.iter_full_flows, host=host, limit=limit)
+    har = await asyncio.to_thread(build_har_export, flows)
+    return web.json_response(har)
+
+
+async def handle_proxy_clear(_request: web.Request) -> web.Response:
+    deleted = await asyncio.to_thread(PROXY_WORKBENCH.store.clear)
+    return web.json_response({"cleared_flows": deleted})
+
+
 async def on_startup(app: web.Application) -> None:
     app["watchdog"] = asyncio.create_task(MANAGER.background_watchdog())
 
@@ -1061,6 +1238,18 @@ def main() -> None:
     app.router.add_post("/v1/close", handle_close)
     app.router.add_post("/v1/hibernate", handle_hibernate)
     app.router.add_post("/v1/selftest", handle_selftest)
+    # Passive HTTP Inspector & Authorized Bug-Bounty Workbench (/v1/proxy/*)
+    app.router.add_get("/v1/proxy/status", handle_proxy_status)
+    app.router.add_get("/v1/proxy/scope", handle_proxy_scope_get)
+    app.router.add_post("/v1/proxy/scope", handle_proxy_scope_post)
+    app.router.add_post("/v1/proxy/open", handle_proxy_open)
+    app.router.add_get("/v1/proxy/flows", handle_proxy_flows)
+    app.router.add_get("/v1/proxy/flow/{flow_id}", handle_proxy_flow_detail)
+    app.router.add_get("/v1/proxy/api-map", handle_proxy_api_map)
+    app.router.add_get("/v1/proxy/lint", handle_proxy_lint)
+    app.router.add_get("/v1/proxy/js-endpoints", handle_proxy_js_endpoints)
+    app.router.add_get("/v1/proxy/export-har", handle_proxy_export_har)
+    app.router.add_post("/v1/proxy/clear", handle_proxy_clear)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     web.run_app(app, host=LISTEN_HOST, port=LISTEN_PORT, print=lambda msg: sys.stderr.write(f"[aegis-browser] {msg}\n"))

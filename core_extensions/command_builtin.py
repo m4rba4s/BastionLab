@@ -2846,6 +2846,31 @@ def register_builtin_commands(router: CommandRouter) -> None:
             content=content[:3900],
         )
 
+    async def cmd_proxy(ctx: CommandContext) -> OutboundMessage:
+        """Zero-token Aegis Passive HTTP Inspector & Authorized ScopeGuard controller."""
+        import shlex
+        workspace = ctx.loop.workspace
+        ctl_script = workspace / "skills" / "web-inspector" / "scripts" / "inspector_ctl.py"
+        raw = ctx.args.strip()
+        try:
+            argv = shlex.split(raw) if raw else ["status"]
+            proc = await asyncio.create_subprocess_exec(
+                "python3",
+                str(ctl_script),
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+            content = out.decode("utf-8", errors="replace").strip() or "✅ Выполнено."
+        except Exception as e:
+            content = f"⚠️ Ошибка Aegis Passive Inspector (/proxy): {e}"
+        return OutboundMessage(
+            channel=ctx.msg.channel,
+            chat_id=ctx.msg.chat_id,
+            content=content[:3900],
+        )
+
     router.exact("/key", cmd_key)
     router.prefix("/key ", cmd_key)
     router.exact("/evolve", cmd_evolve)
@@ -2854,6 +2879,10 @@ def register_builtin_commands(router: CommandRouter) -> None:
     router.prefix("/shannon ", cmd_shannon)
     router.exact("/browse", cmd_browse)
     router.prefix("/browse ", cmd_browse)
+    router.exact("/proxy", cmd_proxy)
+    router.prefix("/proxy ", cmd_proxy)
+    router.exact("/inspect", cmd_proxy)
+    router.prefix("/inspect ", cmd_proxy)
     router.exact("/bounty", cmd_bounty)
     router.prefix("/bounty ", cmd_bounty)
     router.exact("/worker", cmd_worker)

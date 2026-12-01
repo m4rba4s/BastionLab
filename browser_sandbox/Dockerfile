@@ -48,7 +48,7 @@ RUN pip install --no-cache-dir patchright aiohttp \
     && su - pwuser -c "PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers python3 -m patchright install chromium" \
     && chmod -R a+rX /opt/pw-browsers
 
-COPY --chown=pwuser:pwuser ax_distiller.js stealth_human.py browserd.py entrypoint.sh /app/
+COPY --chown=pwuser:pwuser ax_distiller.js stealth_human.py proxy_tap.py browserd.py entrypoint.sh /app/
 RUN chmod +x /app/entrypoint.sh /app/browserd.py
 
 USER pwuser

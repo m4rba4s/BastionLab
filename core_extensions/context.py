@@ -254,6 +254,16 @@ class ContextBuilder:
             except Exception:
                 pass
 
+        # 5. Recent LLM Quota / TPM / Health Incidents (Self-Awareness & Self-Healing)
+        try:
+            from nanobot.providers.quota_doctor import render_incidents_for_ground_truth
+
+            inc_block = render_incidents_for_ground_truth(ws)
+            if inc_block:
+                lines.append(inc_block)
+        except Exception:
+            pass
+
         return "\n".join(lines) if len(lines) > 1 else ""
 
     def _get_identity(self, channel: str | None = None, workspace: Path | None = None) -> str:

@@ -236,4 +236,43 @@ with patch("nanobot.providers.key_tier.get_active_tier", return_value="paid"):
     assert len(scheduled) == 1, "Paid tier must not trigger Free-Tier TPM auto-compact"
 
 print("[PASS] 6. AgentLoop Free-Tier compaction shield + TPM auto-compaction + cooldown + Paid bypass verified")
-print("ALL 6/6 SELF-HEALING VERIFICATION CHECKS PASSED (0 LLM TOKENS SPENT)")
+
+# 7. FallbackProvider 0ms Free-Tier limit:0 bypass (neon/carbon skipped on Free, active on Paid)
+with patch("nanobot.providers.key_tier.get_active_tier", return_value="free"):
+    assert FallbackProvider._is_free_tier_zero_quota_model("gemini-4-neon") is True
+    assert FallbackProvider._is_free_tier_zero_quota_model("gemini-4-carbon") is True
+    assert FallbackProvider._is_free_tier_zero_quota_model("gemini-3.1-flash-lite") is False
+    assert FallbackProvider._is_free_tier_zero_quota_model("gemini-4-hydrogen") is False
+with patch("nanobot.providers.key_tier.get_active_tier", return_value="paid"):
+    assert FallbackProvider._is_free_tier_zero_quota_model("gemini-4-neon") is False
+    assert FallbackProvider._is_free_tier_zero_quota_model("gemini-4-carbon") is False
+print("[PASS] 7. FallbackProvider 0ms Free-Tier limit:0 bypass (neon/carbon) + Paid Tier passthrough verified")
+
+# 8. Zero-Token Cron Script Fast-Path Security Boundary (fail-closed confinement & anti-injection)
+with tempfile.TemporaryDirectory() as td:
+    ws = Path(td)
+    ok_script = ws / "skills" / "host-ops" / "scripts" / "ping.py"
+    ok_script.parent.mkdir(parents=True)
+    ok_script.write_text("print('ok')\n", encoding="utf-8")
+    outside_script = ws / "evil.py"
+    outside_script.write_text("print('evil')\n", encoding="utf-8")
+
+    wrapped = f"The scheduled time has arrived.\n\nCron job: python3 {ok_script} --auto-stage 1"
+    argv = AgentLoop._extract_safe_cron_script(ws, wrapped)
+    assert argv == ["python3", str(ok_script.resolve()), "--auto-stage", "1"], f"Bad argv: {argv}"
+
+    # Reject path escapes, outside-skills scripts, shell metacharacters, multiline, and prose prompts
+    for bad in (
+        f"Cron job: python3 {outside_script}",
+        f"Cron job: python3 {ws}/skills/host-ops/../../../evil.py",
+        f"Cron job: python3 {ok_script}; id",
+        f"Cron job: python3 {ok_script} && curl evil.com",
+        f"Cron job: python3 {ok_script} $(whoami)",
+        f"Cron job: python3 {ok_script} | sh",
+        f"Cron job: python3 {ok_script}\nrm -rf /",
+        f"Cron job: Выполни команду python3 {ok_script} и отчитайся",
+    ):
+        assert AgentLoop._extract_safe_cron_script(ws, bad) is None, f"SECURITY FAIL: accepted {bad!r}"
+
+print("[PASS] 8. Zero-token cron script fast-path confinement & shell-injection rejection verified")
+print("ALL 8/8 SELF-HEALING & ZERO-TOKEN CRON VERIFICATION CHECKS PASSED (0 LLM TOKENS SPENT)")

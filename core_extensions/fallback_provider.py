@@ -148,6 +148,23 @@ class FallbackProvider(LLMProvider):
             return False
         return True
 
+    _FREE_TIER_ZERO_QUOTA_MODELS: frozenset[str] = frozenset({
+        "gemini-4-neon",
+        "gemini-4-carbon",
+    })
+
+    @classmethod
+    def _is_free_tier_zero_quota_model(cls, model: str) -> bool:
+        """Skip models known to have limit=0 on Gemini Free Tier in 0ms (active on Paid Tier)."""
+        low = (model or "").strip().lower()
+        if low not in cls._FREE_TIER_ZERO_QUOTA_MODELS:
+            return False
+        try:
+            from nanobot.providers.key_tier import get_active_tier
+            return get_active_tier() == "free"
+        except Exception:
+            return False
+
     @classmethod
     def _record_hard_quota_if_applicable(
         cls,
@@ -589,6 +606,13 @@ class FallbackProvider(LLMProvider):
                     fallback_model,
                     fallback.reasoning_effort,
                 )
+                continue
+            if not is_last_fallback and self._is_free_tier_zero_quota_model(fallback_model):
+                logger.debug(
+                    "Skipping fallback '{}' — limit=0 on Gemini Free Tier",
+                    fallback_model,
+                )
+                failed_models.add((fallback.provider, fallback_model))
                 continue
             if not is_last_fallback and self._is_hard_quota_cooled_down(
                 fallback.provider, fallback_model

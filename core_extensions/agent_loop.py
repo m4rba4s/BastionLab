@@ -2069,6 +2069,42 @@ class AgentLoop:
         )
         ctx.pending_summary = pending
 
+    @staticmethod
+    def _extract_safe_cron_script(workspace: Path, raw: str) -> list[str] | None:
+        """Extract a single strictly-allowlisted `python3 <workspace>/skills/.../*.py [safe_args]` cron call.
+
+        Security invariants (fail-closed):
+          - Rejects multiline payloads, quotes, redirects, pipes, subshells, and any shell metacharacter.
+          - Resolves script path and requires it to exist strictly inside `<workspace>/skills/`.
+          - Executed via `create_subprocess_exec` (never a shell).
+        """
+        text = (raw or "").strip()
+        if not text:
+            return None
+        if "Cron job:" in text:
+            cmd_line = text.split("Cron job:", 1)[1].strip()
+        else:
+            cmd_line = text
+        if not cmd_line or "\n" in cmd_line or "\r" in cmd_line:
+            return None
+        m = re.fullmatch(
+            r"python3\s+(?P<script>[A-Za-z0-9._/-]+\.py)(?P<args>(?:\s+[A-Za-z0-9._:=/-]+)*)",
+            cmd_line,
+        )
+        if not m:
+            return None
+        raw_script = m.group("script")
+        cand = Path(raw_script) if raw_script.startswith("/") else (workspace / raw_script)
+        try:
+            skills_root = (workspace / "skills").resolve()
+            resolved = cand.resolve()
+            if not resolved.is_file() or not resolved.is_relative_to(skills_root):
+                return None
+        except Exception:
+            return None
+        extra_args = (m.group("args") or "").split()
+        return ["python3", str(resolved), *extra_args]
+
     async def _dispatch_command(self, ctx: TurnContext) -> bool:
         if ctx.kind is TurnKind.SYSTEM or ctx.msg.channel == "system":
             return False
@@ -2081,6 +2117,32 @@ class AgentLoop:
             and ctx.msg.channel != "system"
             and ctx.msg.sender_id != "subagent"
         )
+        is_cron_msg = bool(
+            str(getattr(ctx.msg, "sender_id", "") or "").lower() == "cron"
+            or str(getattr(ctx.msg, "chat_id", "") or "").lower() == "cron"
+            or raw.startswith("The scheduled time has arrived.")
+        )
+        if is_cron_msg:
+            cron_argv = self._extract_safe_cron_script(self.workspace, raw)
+            if cron_argv is not None:
+                logger.info("Zero-token cron script fast-path: {}", " ".join(cron_argv))
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cron_argv,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                    )
+                    out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+                    out_txt = out_bytes.decode("utf-8", errors="replace").strip() or "✅ Cron script completed."
+                except Exception as exc:
+                    out_txt = f"⚠️ Zero-token cron script error: {exc}"
+                ctx.outbound = OutboundMessage(
+                    channel=ctx.msg.channel,
+                    chat_id=ctx.msg.chat_id,
+                    content=out_txt[:3900],
+                    metadata={**dict(ctx.msg.metadata or {}), "render_as": "text"},
+                )
+                return True
         cmd_ctx = CommandContext(
             msg=ctx.msg,
             session=session,

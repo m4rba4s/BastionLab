@@ -30,10 +30,13 @@ RUN pip install --no-cache-dir --user \
              /home/nanobot/.local/bin/clang++ /home/nanobot/.local/bin/x86_64-w64-mingw32-gcc \
              /home/nanobot/.local/bin/x86_64-w64-mingw32-g++
 
-# Overlay BastionLab cognitive, affective, operational-truth, quota-self-healing & Telegram lockdown extensions into nanobot site-packages
+# Overlay BastionLab cognitive, affective, working-memory, operational-truth, quota-self-healing & Telegram lockdown extensions into nanobot site-packages
 COPY --chown=nanobot:nanobot core_extensions/synapse_redis.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/synapse_redis.py
 COPY --chown=nanobot:nanobot core_extensions/affect.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/affect.py
+COPY --chown=nanobot:nanobot core_extensions/working_memory.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/working_memory.py
 COPY --chown=nanobot:nanobot core_extensions/context.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/context.py
+COPY --chown=nanobot:nanobot core_extensions/agent_memory.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/memory.py
+COPY --chown=nanobot:nanobot core_extensions/session_manager.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/session/manager.py
 COPY --chown=nanobot:nanobot core_extensions/agent_loop.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/loop.py
 COPY --chown=nanobot:nanobot core_extensions/agent_runner.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/runner.py
 COPY --chown=nanobot:nanobot core_extensions/agent_tools_self.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/tools/self.py

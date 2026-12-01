@@ -2871,8 +2871,43 @@ def register_builtin_commands(router: CommandRouter) -> None:
             content=content[:3900],
         )
 
+    async def cmd_remember(ctx: CommandContext) -> OutboundMessage:
+        """Zero-token pinned operator directive manager (survives all model switches & compactions)."""
+        from nanobot.agent.working_memory import (
+            add_directive,
+            load_working_memory,
+            remove_directive,
+        )
+
+        workspace = ctx.loop.workspace
+        raw = ctx.args.strip()
+        lowered = raw.lower()
+        if not raw or lowered in ("list", "show", "ls"):
+            data = load_working_memory(workspace)
+            items = data.get("directives") or []
+            lines = [f"📌 **[PINNED OPERATOR DIRECTIVES ({len(items)}) — ВСЕ МОДЕЛИ & ПОСЛЕ КОМПАКТА]**"]
+            for idx, d in enumerate(items, 1):
+                src = d.get("source", "?")
+                lines.append(f"{idx}. {d.get('text', '')} _({src})_")
+            lines.append("\n💡 Добавить: `/remember <правило>` | Удалить: `/remember del <номер>`")
+            return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content="\n".join(lines)[:3900])
+
+        if lowered.startswith(("del ", "rm ", "remove ")):
+            target = raw.split(None, 1)[1].strip()
+            ok, msg = remove_directive(workspace, target)
+            out = f"🗑️ Удалена директива: `{msg}`" if ok else f"⚠️ {msg}"
+            return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content=out)
+
+        ok, msg = add_directive(workspace, raw, source="operator_cmd")
+        out = f"📌 Закреплено навсегда для ВСЕХ моделей: `{msg}`" if ok else f"⚠️ {msg}"
+        return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content=out)
+
     router.exact("/key", cmd_key)
     router.prefix("/key ", cmd_key)
+    router.exact("/remember", cmd_remember)
+    router.prefix("/remember ", cmd_remember)
+    router.exact("/directives", cmd_remember)
+    router.prefix("/directives ", cmd_remember)
     router.exact("/evolve", cmd_evolve)
     router.prefix("/evolve ", cmd_evolve)
     router.exact("/shannon", cmd_shannon)

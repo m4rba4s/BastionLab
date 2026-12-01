@@ -458,6 +458,8 @@ class AgentLoop:
         self._idle_compact_check_interval_s = idle_compact_check_interval_seconds
         self._next_idle_compact_check_at = time.monotonic()
         self._free_tpm_compact_cooldown: dict[str, float] = {}
+        self._next_github_monitor_at: float = time.monotonic() + 90.0
+        self._github_monitor_running: bool = False
         if model_preset:
             self.set_model_preset(model_preset, publish_update=False)
         self._register_default_tools(provider_snapshot_loader=provider_snapshot_loader)
@@ -599,6 +601,9 @@ class AgentLoop:
             session.metadata[SESSION_MODEL_PRESET_LOCKED_KEY] = True
         else:
             session.metadata.pop(SESSION_MODEL_PRESET_LOCKED_KEY, None)
+        # Drop provider-specific continuation state on model switch so the new model
+        # always rebuilds cleanly from portable transcript + Cross-Model Working Memory.
+        session.provider_state = None
         self.sessions.save(session)
         return runtime
 
@@ -1304,6 +1309,40 @@ class AgentLoop:
             active_session_keys=self._pending_queues.keys(),
         )
 
+    def _check_github_bounties_if_due(self) -> None:
+        """Run zero-token GitHub PR/CI/review monitor in background every 20 minutes."""
+        now = time.monotonic()
+        if self._github_monitor_running or now < self._next_github_monitor_at:
+            return
+        script = self.workspace / "skills" / "night-bounty" / "scripts" / "github_monitor.py"
+        if not script.is_file():
+            self._next_github_monitor_at = now + 1200.0
+            return
+        self._next_github_monitor_at = now + 1200.0
+        self._github_monitor_running = True
+
+        async def _poll() -> None:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "python3",
+                    str(script),
+                    "check",
+                    "--notify-tg",
+                    "--quiet-if-clean",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+                text = out.decode("utf-8", errors="replace").strip()
+                if text:
+                    logger.info("GitHub Bounty Monitor: {}", text.splitlines()[0][:200])
+            except Exception as exc:
+                logger.warning("GitHub Bounty Monitor poll failed: {}", exc)
+            finally:
+                self._github_monitor_running = False
+
+        self.schedule_background(_poll())
+
     async def run(self) -> None:
         """Run the agent loop, dispatching messages as tasks to stay responsive to /stop."""
         self._running = True
@@ -1315,6 +1354,7 @@ class AgentLoop:
                     msg = await asyncio.wait_for(self.bus.consume_inbound(), timeout=1.0)
                 except asyncio.TimeoutError:
                     self._check_expired_sessions_if_due()
+                    self._check_github_bounties_if_due()
                     continue
                 except asyncio.CancelledError:
                     # Preserve real task cancellation so shutdown can complete cleanly.
@@ -1962,12 +2002,15 @@ class AgentLoop:
                                 select_adaptive_preset,
                             )
 
+                            active_msgs = (getattr(session, "messages", None) or ())[
+                                int(getattr(session, "last_archived", 0) or 0):
+                            ]
                             ctx_chars = sum(
                                 len(str(m.get("content") or ""))
-                                for m in (getattr(session, "messages", None) or ())
-                                if isinstance(m, dict)
+                                for m in active_msgs
+                                if isinstance(m, dict) and not m.get("_command")
                             )
-                            ctx_tokens = ctx_chars // 4
+                            ctx_tokens = ctx_chars // 3
                             auto_preset = select_adaptive_preset(
                                 str(ctx.msg.content),
                                 cur_preset,
@@ -1980,6 +2023,8 @@ class AgentLoop:
                             ):
                                 auto_preset = "hydrogen_high" if "hydrogen_high" in presets else "main"
                             if auto_preset in presets:
+                                if auto_preset != cur_preset:
+                                    session.provider_state = None
                                 session.metadata[SESSION_MODEL_PRESET_METADATA_KEY] = auto_preset
                                 if auto_preset == "deep_research" or getattr(
                                     presets[auto_preset], "exclusive", False
@@ -2165,11 +2210,14 @@ class AgentLoop:
         ctx.turn_latency_ms = max(0, int((time.time() - latency_started_at) * 1000))
         if ctx.usage is not None and not ctx.ephemeral:
             session.metadata["_last_usage"] = ctx.usage.to_dict()
+        _active_model = str(getattr(ctx.runtime, "model", "") or "") if ctx.runtime is not None else ""
+        _active_preset = str(getattr(ctx.runtime, "model_preset", "") or "") if ctx.runtime is not None else ""
         self._save_turn(
             session, ctx.all_messages, ctx.save_skip,
             turn_latency_ms=ctx.turn_latency_ms,
             summary_checkpoint=ctx.summary_checkpoint,
             input_persisted_early=ctx.input_persisted_early,
+            origin_model=_active_model,
         )
         if (
             not ctx.ephemeral
@@ -2190,6 +2238,36 @@ class AgentLoop:
                 turn_id=ctx.turn_id,
                 attributes=ctx.attributes,
             )
+            if ctx.kind is TurnKind.USER:
+                try:
+                    from nanobot.agent.working_memory import (
+                        capture_explicit_directives,
+                        update_turn_handoff,
+                    )
+
+                    user_txt = str(ctx.original_user_text or ctx.msg.content or "")
+                    capture_explicit_directives(self.workspace, user_txt)
+                    turn_tools: list[str] = []
+                    for m in (ctx.all_messages or ())[ctx.save_skip:]:
+                        if isinstance(m, dict) and m.get("role") == "assistant":
+                            for tc in (m.get("tool_calls") or ()):
+                                if isinstance(tc, dict):
+                                    fn = tc.get("function")
+                                    fn_name = fn.get("name") if isinstance(fn, dict) else tc.get("name")
+                                    if fn_name:
+                                        turn_tools.append(str(fn_name))
+                    update_turn_handoff(
+                        self.workspace,
+                        session_key=ctx.session_key,
+                        model=_active_model,
+                        preset=_active_preset,
+                        user_text=user_txt,
+                        assistant_text=str(ctx.final_content or ""),
+                        recent_tools=turn_tools,
+                        stop_reason=str(ctx.stop_reason or ""),
+                    )
+                except Exception as wm_exc:
+                    logger.warning("working_memory handoff update failed: {}", wm_exc)
             self._maybe_schedule_free_tier_tpm_compact(ctx, session)
 
     async def _run_delayed_tpm_compact(
@@ -2365,6 +2443,7 @@ class AgentLoop:
         turn_latency_ms: int | None = None,
         summary_checkpoint: SessionSummaryCheckpoint | None = None,
         input_persisted_early: bool = False,
+        origin_model: str = "",
     ) -> None:
         """Commit new-turn messages and an optional summary boundary."""
         declared_tool_call_ids = {
@@ -2466,6 +2545,8 @@ class AgentLoop:
                     entry["content"] = filtered
                 if isinstance(runtime_context_meta, dict):
                     entry[RUNTIME_CONTEXT_HISTORY_META] = runtime_context_meta
+            if role == "assistant" and origin_model and entry.get("tool_calls"):
+                entry["_origin_model"] = origin_model
             entry.setdefault("timestamp", datetime.now().isoformat())
             session.messages.append(entry)
             if role == "user":

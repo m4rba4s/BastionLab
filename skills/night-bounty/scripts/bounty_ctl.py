@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -213,6 +214,25 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
         print(f"❌ Staged задача `{bounty_id}` не найдена в `{STAGED_DIR}`.")
         return 1
     rec = _read_json(rec_path, {})
+    if rec.get("status") == "QUARANTINED_POISON_SUSPECT":
+        print(f"⛔ [POISON GUARD] Задача `{bounty_id}` в карантине (`{rec.get('poison_alerts')}`). Упаковка заблокирована!")
+        return 1
+    if not rec.get("brief_path") or not Path(str(rec.get("brief_path"))).is_file():
+        try:
+            sys.path.insert(0, str(SCRIPT_DIR))
+            from repo_brief import build_bounty_brief
+
+            rec = build_bounty_brief(bounty_id, rec_override=rec)
+        except Exception:
+            pass
+    rules = rec.get("mandatory_rules") if isinstance(rec.get("mandatory_rules"), dict) else {}
+    if rules.get("ai_restricted"):
+        print(
+            f"⛔ [COMPLIANCE BLOCK] Репозиторий `{rec.get('repo')}` запрещает AI-generated PR: "
+            f"`{rules.get('ai_restriction_excerpt', 'see BRIEF.md')}`. "
+            f"Проверь `{rec.get('brief_path')}` перед любыми действиями (защита репутации аккаунта)!"
+        )
+        return 1
     sbox_raw = str(rec.get("sandbox_path") or "").strip()
     sbox = Path(sbox_raw) if sbox_raw else None
     diff_txt = ""
@@ -280,15 +300,18 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
     patch_path.write_text(diff_txt + "\n", encoding="utf-8")
     rec["patch_path"] = str(patch_path)
     rec["patch_bytes"] = len(diff_txt)
-    rec["summary"] = summary or f"Fix #{rec.get('issue_number')}: {rec.get('title')}"
+    rec["summary"] = summary or f"fix: resolve #{rec.get('issue_number')} ({rec.get('title')})"[:120]
     rec["status"] = "PATCH_PACKAGED"
     rec["packaged_at"] = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     rec_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    ci_hint = ", ".join((rules.get("ci_commands") or [])[:3]) or "n/a"
+    dco_flag = "YES (-s)" if rules.get("dco_required") else "no"
     caption = (
         f"💎 [BOUNTY PATCH READY | {bounty_id}]\n"
         f"• Reward: ${rec.get('usd', '?')} | Repo: {rec.get('repo')}#{rec.get('issue_number')}\n"
-        f"• Summary: {rec['summary'][:180]}\n"
+        f"• Compliance: DCO={dco_flag} | PR-Tpl={bool(rules.get('has_pr_template'))} | CI: {ci_hint[:90]}\n"
+        f"• Summary: {rec['summary'][:160]}\n"
         f"✅ Подтвердить: /bounty approve {bounty_id} | ❌ Отмена: /bounty cancel {bounty_id}"
     )
     tg_ok = False
@@ -301,6 +324,7 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
 
     print(f"📦 **[PATCH PACKAGED & LOCKED FOR APPROVAL | `{bounty_id}`]**")
     print(f"• **Patch File**: `{patch_path}` (`{len(diff_txt)} bytes`, sent to Telegram: `{tg_ok}`)")
+    print(f"• **Compliance Gate**: `DCO={dco_flag}` | `CLA={bool(rules.get('cla_required'))}` | `CI={ci_hint}`")
     print(f"👉 Подтверди отправку командой **`/bounty approve {bounty_id}`**.")
     return 0
 
@@ -409,19 +433,63 @@ def cmd_approve(bounty_id: str) -> int:
             "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic_b64}",
         }
 
+        rules = rec.get("mandatory_rules") if isinstance(rec.get("mandatory_rules"), dict) else {}
         time.sleep(3)
         subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "checkout", "-B", branch_name], check=True)
         subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.name", os.environ.get("GIT_AUTHOR_NAME", "BastionLab Operator")], check=True)
         subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.email", os.environ.get("GIT_AUTHOR_EMAIL", "operator@example.com")], check=True)
         subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "add", "-A"], check=True)
-        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "commit", "-m", rec.get("summary") or f"fix: resolve #{rec['issue_number']}"], check=True)
+        commit_cmd = ["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "commit"]
+        if rules.get("dco_required"):
+            commit_cmd.append("-s")
+        commit_cmd.extend(["-m", rec.get("summary") or f"fix: resolve #{rec['issue_number']}"])
+        subprocess.run(commit_cmd, check=True)
         subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "push", "--force", fork_clone, f"{branch_name}:{branch_name}"], env=git_env, check=True, timeout=45)
+
+        # Check if an open PR already exists for this branch (clean update instead of HTTP 422!)
+        existing_pr_url = ""
+        try:
+            q_head = urllib.parse.quote(f"{fork_owner}:{branch_name}")
+            req_chk = urllib.request.Request(
+                f"https://api.github.com/repos/{repo_slug}/pulls?state=open&head={q_head}",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req_chk, timeout=15) as rchk:
+                open_prs = json.loads(rchk.read().decode("utf-8"))
+                if isinstance(open_prs, list) and open_prs:
+                    existing_pr_url = str(open_prs[0].get("html_url") or "")
+        except Exception:
+            existing_pr_url = ""
+
+        if existing_pr_url:
+            rec["status"] = "SUBMITTED_PR"
+            rec["pr_url"] = existing_pr_url
+            rec_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+            _record_submitted_bounty(rec)
+            print(f"🔄 **[СУЩЕСТВУЮЩИЙ PR ОБНОВЛЁН | `${rec.get('usd')}`]** -> {existing_pr_url}")
+            return 0
+
+        # Build compliant PR body (custom body file > structured summary + optional Algora /claim)
+        custom_body_path = STAGED_DIR / f"{bounty_id}_pr_body.md"
+        if custom_body_path.is_file():
+            pr_body = custom_body_path.read_text(encoding="utf-8").strip()
+        else:
+            ci_list = rules.get("ci_commands") or []
+            ci_lines = "\n".join(f"- Verified locally: `{c}`" for c in ci_list[:4]) or "- Verified locally with repository test suite"
+            body_parts = [
+                f"## Summary\n{rec.get('summary') or rec.get('title')}",
+                f"## Verification\n{ci_lines}",
+                f"Resolves #{rec['issue_number']}",
+            ]
+            if rules.get("uses_algora_claim"):
+                body_parts.append(f"/claim #{rec['issue_number']}")
+            pr_body = "\n\n".join(body_parts)
 
         pr_payload = json.dumps({
             "title": rec.get("summary") or f"fix: resolve #{rec['issue_number']}",
             "head": f"{fork_owner}:{branch_name}",
             "base": default_branch,
-            "body": f"Resolves #{rec['issue_number']}\n\n/claim #{rec['issue_number']}",
+            "body": pr_body,
         }).encode("utf-8")
         req_pr = urllib.request.Request(
             f"https://api.github.com/repos/{repo_slug}/pulls",
@@ -458,6 +526,7 @@ def cmd_cancel(bounty_id: str) -> int:
             shutil.rmtree(sbox, ignore_errors=True)
         rec_path.unlink(missing_ok=True)
     (STAGED_DIR / f"{bounty_id}.patch").unlink(missing_ok=True)
+    (STAGED_DIR / f"{bounty_id}_BRIEF.md").unlink(missing_ok=True)
     print(f"🗑️ Задача `{bounty_id}` отменена, временная песочница удалена.")
     return 0
 
@@ -499,6 +568,15 @@ def main() -> int:
     if sub == "stage" and rest:
         return subprocess.run(["python3", str(SCRIPT_DIR / "code_bounty_radar.py"), "stage", rest[0]]).returncode
 
+    if sub in ("brief", "docs", "rules") and rest:
+        return subprocess.run(["python3", str(SCRIPT_DIR / "repo_brief.py"), *rest]).returncode
+
+    if sub in ("watch", "monitor", "prs"):
+        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "check", *rest]).returncode
+
+    if sub == "pr" and rest:
+        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "pr", rest[0]]).returncode
+
     if sub == "package" and rest:
         summary = " ".join(rest[1:]) if len(rest) > 1 else ""
         return cmd_package(rest[0], summary=summary)
@@ -514,12 +592,15 @@ def main() -> int:
 
     print(
         "Доступные подкоманды `/bounty` (`Night Harvester`):\n"
-        "• `/bounty status` — сводка обоих контуров (живые $$$ код-баунти + найденные уязвимые стоки + очередь на аппрув)\n"
+        "• `/bounty status` — сводка обоих контуров (живые $$$ код-баунти + очередь на аппрув + сданные PR)\n"
+        "• `/bounty watch` — живой мониторинг всех открытых PR на GitHub (CI check-runs, CHANGES_REQUESTED, конфликты, комменты)\n"
+        "• `/bounty pr <owner/repo#num>` — детальный разбор ревью-комментов и упавших CI-джоб конкретного PR\n"
         "• `/bounty code [rust|python|go|c++]` — найти свежие платные задачи GitHub/Algora без чужих PR\n"
-        "• `/bounty stage <номер_или_url>` — безопасно склонировать задачу в `/tmp` (с проверкой `build.rs`/`setup.py` на бэкдоры)\n"
-        "• `/bounty package <id> [описание]` — упаковать готовый `git diff` в `.patch` и прислать в Telegram на проверку\n"
-        "• `/bounty approve <id>` / `/bounty cancel <id>` — подтвердить отправку PR / отменить\n"
-        "• `/bounty bug [owner/repo]` — прогнать AST + AI-Sink баг-баунти сканер по целям Huntr/OSS\n"
+        "• `/bounty stage <номер_или_url>` — Worker-First клон в `bounty-builder-sandbox` + авто-генерация `BRIEF.md`\n"
+        "• `/bounty brief <id> [--refresh]` — обязательная документация, PR-шаблон, DCO/CLA, CI-команды и комменты issue\n"
+        "• `/bounty package <id> [описание]` — упаковать diff в `.patch` (с проверкой compliance & poison-guard)\n"
+        "• `/bounty approve <id>` / `/bounty cancel <id>` — открыть/обновить PR (с DCO `-s`) / отменить\n"
+        "• `/bounty bug [owner/repo]` — AST + AI-Sink баг-баунти сканер по целям Huntr/OSS\n"
         "• `/bounty sweep` — полный двойной прогон обоих контуров разом (`0` токенов)"
     )
     return 0

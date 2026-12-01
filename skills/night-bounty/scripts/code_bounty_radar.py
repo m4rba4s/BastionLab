@@ -410,6 +410,13 @@ def stage_code_bounty(target: str) -> dict[str, Any]:
         "status": "QUARANTINED_POISON_SUSPECT" if poison_alerts else "STAGED_FOR_PATCH",
     }
     (STAGED_DIR / f"{chosen['id']}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        sys.path.insert(0, str(SCRIPT_DIR))
+        from repo_brief import build_bounty_brief
+
+        record = build_bounty_brief(chosen["id"], rec_override=record)
+    except Exception:
+        pass
     return record
 
 
@@ -439,11 +446,23 @@ def main() -> int:
             print(f"• **Local Mirror**: `{rec['sandbox_path']}` (`{rec['repo_size_mb']} MB`, `{rec['language']}`)")
         else:
             print(f"• **Mode**: `WORKER-ONLY` (`~{rec['repo_size_mb']} MB` heavy repo — сборки/тесты/редактирование строго в `bounty-builder-sandbox`!)")
+        rules = rec.get("mandatory_rules") if isinstance(rec.get("mandatory_rules"), dict) else {}
+        if rec.get("brief_path"):
+            ci_txt = ", ".join((rules.get("ci_commands") or [])[:4]) or "проверь .github/workflows"
+            docs_txt = ", ".join((rules.get("docs_found") or [])[:6]) or "нет"
+            print(f"• **📚 Mandatory Repo Brief (ПРОЧИТАЙ ДО КОДА!)**: `{rec['brief_path']}` (или `/bounty brief {rec['id']}`)")
+            print(f"  - Docs: `{docs_txt}` | DCO=`{bool(rules.get('dco_required'))}` | CLA=`{bool(rules.get('cla_required'))}` | PR-Template=`{bool(rules.get('has_pr_template'))}`")
+            print(f"  - Exact CI Commands: `{ci_txt}`")
+            if rules.get("ai_restricted"):
+                print(f"  - 🚨 **AI-PR POLICY WARNING**: `{rules.get('ai_restriction_excerpt')}`")
+            if rec.get("competing_prs"):
+                c_list = ", ".join(f"#{p.get('number')}(@{p.get('author')})" for p in rec["competing_prs"][:4])
+                print(f"  - ⚔️ **Competing Open PRs**: `{c_list}`")
         if rec["poison_alerts"]:
             print(f"• 🚨 **POISON GUARD BLOCKED BUILD**: `{rec['poison_alerts']}`")
         else:
             print("• ✅ **Build-Script Security Audit**: `CLEAN` (безопасно писать патч и гонять тесты в `bounty-builder-sandbox`)")
-            print(f"• 👉 После подготовки патча сохрани diff через `/bounty package {rec['id']}` и подтверди `/bounty approve {rec['id']}`.")
+            print(f"• 👉 Шаг 1: прочитай `/bounty brief {rec['id']}`. Шаг 2: реализуй фикс + прогони CI-команды в воркере. Шаг 3: `/bounty package {rec['id']}`.")
         return 0
 
     items = scan_code_bounties(lang_filter=ns.lang, min_usd=ns.min_usd, limit=ns.limit)

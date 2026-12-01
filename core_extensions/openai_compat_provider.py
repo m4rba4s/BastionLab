@@ -836,6 +836,16 @@ class OpenAICompatProvider(LLMProvider):
         model: str | None = None,
     ) -> list[dict[str, Any]]:
         """Strip non-standard keys, normalize tool_call IDs."""
+        tc_origin_models: dict[str, str] = {}
+        for orig_m in messages:
+            if not isinstance(orig_m, dict) or orig_m.get("role") != "assistant":
+                continue
+            orig_mod = str(orig_m.get("_origin_model") or "")
+            if not orig_mod:
+                continue
+            for tc in (orig_m.get("tool_calls") or ()):
+                if isinstance(tc, dict) and tc.get("id"):
+                    tc_origin_models[str(tc["id"])] = orig_mod
         sanitized = LLMProvider._sanitize_request_messages(messages, _ALLOWED_MSG_KEYS)
         id_map: dict[str, str] = {}
         pending_tool_ids: dict[str, deque[str]] = {}
@@ -853,7 +863,11 @@ class OpenAICompatProvider(LLMProvider):
             for msg in sanitized:
                 msg.pop("reasoning_content", None)
         if self._spec and self._spec.name == "gemini":
-            sanitized = self._ensure_gemini_thought_signatures(sanitized)
+            sanitized = self._ensure_gemini_thought_signatures(
+                sanitized,
+                target_model=model_name,
+                tc_origin_models=tc_origin_models,
+            )
 
         def map_id(value: Any) -> Any:
             if not isinstance(value, str):
@@ -949,16 +963,22 @@ class OpenAICompatProvider(LLMProvider):
         return None
 
     def _ensure_gemini_thought_signatures(
-        self, messages: list[dict[str, Any]]
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        target_model: str = "",
+        tc_origin_models: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Keep migrated tool history wire-valid without losing tool context.
 
         Gemini requires the first call in each function-call step to carry a
         thought signature. Native parallel calls intentionally leave later
         calls unsigned, so they must remain in their original order. For a
-        fully unsigned step imported from another provider, Google documents
-        ``skip_thought_signature_validator`` as a last-resort migration value.
+        fully unsigned step or cross-model step (e.g. hydrogen -> flash-lite /
+        neon -> carbon), Google documents ``skip_thought_signature_validator``
+        as the safe migration value.
         """
+        origin_map = tc_origin_models or {}
         kept: list[dict[str, Any]] = []
         for msg in messages:
             role = msg.get("role")
@@ -981,7 +1001,14 @@ class OpenAICompatProvider(LLMProvider):
                 continue
 
             clean_calls = typed_calls
-            if self._gemini_thought_signature(typed_calls[0]) is None:
+            first_tc_id = str(typed_calls[0].get("id") or "")
+            origin_model = str(msg.get("_origin_model") or origin_map.get(first_tc_id) or "")
+            is_cross_model = bool(
+                origin_model
+                and target_model
+                and _model_slug(origin_model) != _model_slug(target_model)
+            )
+            if is_cross_model or self._gemini_thought_signature(typed_calls[0]) is None:
                 first = dict(typed_calls[0])
                 extra_value = first.get("extra_content")
                 extra = dict(cast(dict[str, Any], extra_value)) if isinstance(
@@ -996,9 +1023,12 @@ class OpenAICompatProvider(LLMProvider):
                 first["extra_content"] = extra
                 clean_calls = [first, *typed_calls[1:]]
 
-            if clean_calls != call_values:
+            if clean_calls != call_values or is_cross_model:
                 msg = dict(msg)
                 msg["tool_calls"] = clean_calls
+                if is_cross_model:
+                    msg.pop("reasoning_content", None)
+            msg.pop("_origin_model", None)
             kept.append(msg)
         return kept
 

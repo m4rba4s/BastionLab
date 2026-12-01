@@ -500,6 +500,19 @@ class MyTool(Tool):
             return ToolResult.error(
                 "Error: internal 'emergency_fallback' presets are reserved for automatic failover and cannot be manually pinned"
             )
+        try:
+            from nanobot.providers.key_tier import get_active_tier
+
+            if get_active_tier() == "free" and (
+                name.startswith(("neon", "carbon")) or name == "deep_research"
+            ):
+                return ToolResult.error(
+                    f"Error: preset '{name}' uses a Paid-only model (limit: 0 on Free Tier). "
+                    "Do NOT claim you switched to Neon/Carbon while on Free Tier — stay on Hydrogen/auto "
+                    "or ask the operator to run `/key paid` first."
+                )
+        except Exception:
+            pass
         session_key = current_request_session_key()
         old = self._runtime_control.snapshot().model_preset
         try:

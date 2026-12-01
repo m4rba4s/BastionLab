@@ -254,7 +254,89 @@ class ContextBuilder:
             except Exception:
                 pass
 
-        # 5. Recent LLM Quota / TPM / Health Incidents (Self-Awareness & Self-Healing)
+        # 5. Cross-Model Working Memory & Pinned Operator Directives (survives model switches & compaction)
+        try:
+            from nanobot.agent.working_memory import render_working_memory_for_prompt
+
+            active_model = ""
+            active_preset = ""
+            try:
+                aff_p = ws / "memory" / "AFFECT.json"
+                if aff_p.is_file():
+                    aff_d = _json.loads(aff_p.read_text(encoding="utf-8"))
+                    active_model = str(aff_d.get("active_model") or "")
+                    active_preset = str(aff_d.get("active_preset") or "")
+            except Exception:
+                pass
+            wm_block = render_working_memory_for_prompt(
+                ws,
+                active_model=active_model,
+                active_preset=active_preset,
+            )
+            if wm_block:
+                lines.append(wm_block)
+        except Exception:
+            pass
+
+        # 6. Live GitHub PR / CI / Maintainer Review Monitor (0 tokens, synced via GITHUB_TOKEN)
+        pr_mon = income_dir / "pr_monitor_state.json"
+        if pr_mon.is_file():
+            try:
+                mon_data = _json.loads(pr_mon.read_text(encoding="utf-8"))
+                prs = mon_data.get("prs") if isinstance(mon_data, dict) else {}
+                if isinstance(prs, dict) and prs:
+                    mon_ts = str(mon_data.get("checked_at_utc") or "?")
+                    pr_lines: list[str] = []
+                    for _k, info in list(prs.items())[:8]:
+                        if not isinstance(info, dict):
+                            continue
+                        st = str(info.get("state") or "?").upper()
+                        ci = str(info.get("ci_state") or "UNKNOWN").upper()
+                        rev = str(info.get("review_state") or "NONE").upper()
+                        mrg = str(info.get("mergeable_state") or "?")
+                        flags: list[str] = []
+                        if ci in ("FAILURE", "ERROR"):
+                            failed = ", ".join((info.get("failed_checks") or [])[:3])
+                            flags.append(f"CI_FAIL({failed or 'check'})")
+                        if rev == "CHANGES_REQUESTED":
+                            flags.append("CHANGES_REQUESTED")
+                        if mrg == "dirty":
+                            flags.append("MERGE_CONFLICT")
+                        if info.get("last_external_comment"):
+                            c_author = info.get("last_external_author", "?")
+                            c_snip = str(info.get("last_external_comment") or "").replace("\n", " ")[:110]
+                            flags.append(f"last_msg(@{c_author}: \"{c_snip}\")")
+                        flag_txt = " | " + "; ".join(flags) if flags else ""
+                        pr_lines.append(
+                            f"  - `{info.get('repo')}#{info.get('pr_number')}` [${info.get('usd', '?')}] "
+                            f"`state={st}` `ci={ci}` `review={rev}`{flag_txt}"
+                        )
+                    if pr_lines:
+                        lines.append(f"- **Live GitHub PR & CI Watchlist** (synced `{mon_ts}` — run `/bounty watch` to refresh):")
+                        lines.extend(pr_lines)
+            except Exception:
+                pass
+
+        # 7. Mandatory Repo Docs & CI Rules for Active Staged Bounties
+        if active_staged:
+            doc_notes: list[str] = []
+            for rec in active_staged[:3]:
+                bid = str(rec.get("id") or "")
+                rules = rec.get("mandatory_rules") if isinstance(rec.get("mandatory_rules"), dict) else {}
+                brief_p = str(rec.get("brief_path") or "")
+                if rules or brief_p:
+                    ci_cmds = ", ".join((rules.get("ci_commands") or [])[:3]) or "check CI yml"
+                    dco = "DCO_REQUIRED" if rules.get("dco_required") else "no-DCO"
+                    ai_ban = " ⚠️AI_PR_RESTRICTED" if rules.get("ai_restricted") else ""
+                    doc_notes.append(
+                        f"  - `{bid}`: MUST read `{brief_p or f'bounty_ctl.py brief {bid}'}` before coding! "
+                        f"(`{dco}`, CI=`{ci_cmds}`{ai_ban})"
+                    )
+            if doc_notes:
+                lines.append("- **Mandatory Repo Docs & Compliance Pre-Flight (DO NOT skip before coding!)**:")
+                lines.extend(doc_notes)
+
+        # 8. Recent LLM Quota / TPM / Health Incidents (Self-Awareness & Self-Healing)
         try:
             from nanobot.providers.quota_doctor import render_incidents_for_ground_truth
 

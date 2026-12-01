@@ -57,8 +57,10 @@ python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py bug BerriAI/litellm
 ```
 
-## 4. Жёсткие правила репутации и безопасности
+## 4. Жёсткие правила репутации и безопасности («Zero-Slop Engineering Law»)
 1. **НЕ начинай кодить до чтения `/bounty brief <id>`**: соблюдай `CONTRIBUTING.md`, `AGENTS.md`, `PULL_REQUEST_TEMPLATE.md`, DCO/CLA и прогоняй точные команды из `.github/workflows/*.yml`.
-2. **НИКОГДА не обходи `bounty_ctl.py` / `worker_ctl.py`** ручными git/curl-скриптами для упаковки/пуша PR.
-3. **Никогда не запускай тесты**, если `stage` выдал `QUARANTINED_POISON_SUSPECT` или `ai_restricted=true`.
-4. **Никакой самовольной отправки PR** в обход `/bounty approve <id>`.
+2. **ЖЕЛЕЗНОЕ ПРАВИЛО КОМПИЛЯЦИИ И ТЕСТОВ**: НИКОГДА не вызывай `bounty_ctl.py package`, пока твой патч **не скомпилировался без ошибок**, **не прошёл форматтер/линтер** (`cargo fmt --check`, `cargo clippy`, `ruff`/`mypy`, `tsc --noEmit`) и **не прошёл юнит-тесты** внутри `bounty-worker`. Запрещено отправлять «заглушки» без реального подключения к caller'у!
+3. **ПРОВЕРЬ ЖИВОСТЬ БАУНТИ ДО РАБОТЫ**: убедись, что у issue всё ещё висит активный баунти-лейбл, репозиторий ≥100★ с пушами за последние 90 дней, нет 3+ конкурирующих PR и задача не требует физического железа (автомобиль, редкая GPU и т.п.).
+4. **НИКОГДА не коммить мусор**: `bounty_ctl.py` физически заблокирует `<untrusted_worker_output`, баннеры воркера, секреты и раздутые `package-lock.json` (>300 строк). Перед `package` всегда проверяй `git diff --stat` в `bounty-worker`.
+5. **НИКОГДА не обходи `bounty_ctl.py` / `worker_ctl.py`** ручными git/curl-скриптами и **не открывай PR** в обход `/bounty approve <id>` / «подтверждаю».
+6. **Никогда не запускай тесты**, если `stage` выдал `QUARANTINED_POISON_SUSPECT` или `ai_restricted=true`.

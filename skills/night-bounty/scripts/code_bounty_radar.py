@@ -38,7 +38,7 @@ AMOUNT_K_RX = re.compile(r"\$\s?([0-9]{1,2}(?:\.[0-9])?)\s?[kK]\b")
 AMOUNT_USD_RX = re.compile(r"\b([0-9]{2,5})\s?(?:USD|USDC)\b", re.IGNORECASE)
 SCAM_REPO_PATTERNS = re.compile(
     r"(bounty-plaza|ies-boilerroom|securebananalabs|unsafelabs|solana-agent-bounties|"
-    r"clankernation|bounty-pipeline|airdrop|casino|drainer|crack|cheat)",
+    r"clankernation|limitlessprojects|bounty-pipeline|airdrop|casino|drainer|crack|cheat)",
     re.IGNORECASE,
 )
 SKIP_LABEL_PATTERNS = re.compile(
@@ -47,6 +47,12 @@ SKIP_LABEL_PATTERNS = re.compile(
 )
 ACTIVE_BOUNTY_LABEL_RX = re.compile(
     r"(bounty|💎|algora|polar|opire|reward|funded|paid|\$\s?[0-9]{2,})",
+    re.IGNORECASE,
+)
+HW_ONLY_PATTERNS = re.compile(
+    r"\b(ford\s+f-?150|toyota|honda|tesla|vehicle|car\s+port|can\s+bus|intel\s+arc|"
+    r"rtx\s*[45]0\d0|nvidia\s+b\d00|hardware\s+required|physical\s+device|"
+    r"raspberry\s+pi|fpga|usb\s+dongle)\b",
     re.IGNORECASE,
 )
 _MIN_LEGIT_STARS = 100
@@ -199,13 +205,13 @@ def scan_code_bounties(
     submitted_map = _load_submitted_bounty_map()
     queries = [
         (
-            'is:issue is:open no:assignee label:"💎 Bounty" -label:"💰 Rewarded" '
-            '-user:SecureBananaLabs -user:UnsafeLabs -user:IES-BoilerRoom -user:ClankerNation '
+            'is:issue is:open no:assignee commenter:algora-pbc[bot] label:"💎 Bounty" -label:"💰 Rewarded" '
+            '-user:SecureBananaLabs -user:UnsafeLabs -user:IES-BoilerRoom -user:ClankerNation -user:limitlessprojects '
             'comments:<16 sort:updated-desc'
         ),
         (
             'is:issue is:open no:assignee label:bounty -label:"💰 Rewarded" '
-            '-user:SecureBananaLabs -user:UnsafeLabs -user:IES-BoilerRoom -user:ClankerNation '
+            '-user:SecureBananaLabs -user:UnsafeLabs -user:IES-BoilerRoom -user:ClankerNation -user:limitlessprojects '
             'comments:<16 sort:updated-desc'
         ),
     ]
@@ -213,7 +219,9 @@ def scan_code_bounties(
         queries = [f"{q} language:{lang_filter}" for q in queries]
 
     raw_items: dict[str, dict[str, Any]] = {}
-    for q in queries:
+    for idx, q in enumerate(queries):
+        if idx > 0:
+            time.sleep(4.0)
         enc = urllib.parse.quote(q)
         try:
             data = _gh_get(f"https://api.github.com/search/issues?q={enc}&per_page=25")
@@ -223,7 +231,6 @@ def scan_code_bounties(
                     raw_items[url] = it
         except Exception:
             continue
-        time.sleep(0.35)
 
     has_tok = bool(_gh_token())
     max_repo_calls = 40 if has_tok else 14
@@ -259,8 +266,11 @@ def scan_code_bounties(
         if bid_cand in submitted_map or f"{repo_slug}#{issue_num}" in submitted_map:
             continue
 
+        title = str(it.get("title") or "")
         body = str(it.get("body") or "")
         if "manual pull requests from human engineers are not reviewed" in body.lower():
+            continue
+        if HW_ONLY_PATTERNS.search(title + " " + body[:1500]):
             continue
 
         # Verify repo legitimacy (stars >= 100, active within 90d, not fork/archived, not slop-farm)

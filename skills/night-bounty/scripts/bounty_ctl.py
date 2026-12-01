@@ -79,13 +79,29 @@ def _is_unsafe_patch_path(raw_path: str) -> bool:
     return False
 
 
+_AGENT_ARTIFACT_RX = re.compile(
+    r"(<untrusted_worker_output|<untrusted_browser_observation|<untrusted_github_doc|"
+    r"<untrusted_http_trace|UNTRUSTED SANDBOX DATA ONLY|⚙️\s*\*\*\[WORKER)",
+    re.IGNORECASE,
+)
+_PATCH_SECRET_RX = re.compile(
+    r"(AQ\.[A-Za-z0-9._-]{16,}|AIza[A-Za-z0-9._-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|"
+    r"sk-[A-Za-z0-9]{20,}|BEGIN (?:OPENSSH|RSA|EC|DSA|PGP) PRIVATE KEY)"
+)
+_LOCKFILE_NAMES = frozenset({"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock"})
+
+
 def _validate_safe_unified_diff(diff_txt: str) -> tuple[bool, str]:
-    """Strictly validate an untrusted unified diff from an isolated sidecar before git apply (Trust Boundary V1)."""
+    """Strictly validate an untrusted unified diff before packaging/git apply (Trust Boundary V1 + Reputation Gate)."""
     raw_bytes = diff_txt.encode("utf-8", errors="replace")
     if len(raw_bytes) > _MAX_WORKER_DIFF_BYTES:
         return False, f"Worker diff exceeds hard cap ({len(raw_bytes)} > {_MAX_WORKER_DIFF_BYTES} bytes)"
     if "\x00" in diff_txt:
         return False, "Diff contains NUL byte"
+
+    cur_file = ""
+    lockfile_added: dict[str, int] = {}
+
     for line in diff_txt.splitlines():
         if line == "GIT binary patch" or line.startswith("Binary files "):
             return False, "Binary patches from untrusted sidecar are forbidden"
@@ -94,19 +110,33 @@ def _validate_safe_unified_diff(diff_txt: str) -> tuple[bool, str]:
         m = _DIFF_HEADER_PATH_RX.match(line)
         if m:
             if m.group(1) is not None:
-                # diff --git a/foo b/bar
                 tokens = m.group(1).strip().split()
                 for tok in tokens:
                     if _is_unsafe_patch_path(tok):
                         return False, f"Unsafe path in diff header: `{tok}`"
+                if tokens:
+                    cur_file = tokens[-1].removeprefix("b/").rsplit("/", 1)[-1].lower()
             elif m.group(2) is not None:
-                # --- a/foo or +++ b/bar (optional timestamp after tab)
                 path_part = m.group(2).split("\t", 1)[0].strip()
                 if _is_unsafe_patch_path(path_part):
                     return False, f"Unsafe target path in patch header: `{path_part}`"
             elif m.group(3) is not None:
                 if _is_unsafe_patch_path(m.group(3)):
                     return False, f"Unsafe rename/copy path in patch header: `{m.group(3)}`"
+            continue
+
+        # Reputation & OpSec Gate on added content lines
+        if line.startswith("+") and not line.startswith("+++"):
+            added_body = line[1:]
+            if _AGENT_ARTIFACT_RX.search(added_body):
+                return False, "[REPUTATION GATE] Diff contains agent/sandbox wrapper artifacts (<untrusted_* / WORKER banner)!"
+            if _PATCH_SECRET_RX.search(added_body):
+                return False, "[OPSEC GATE] Diff appears to contain a raw credential/API key/private key!"
+            if cur_file in _LOCKFILE_NAMES:
+                lockfile_added[cur_file] = lockfile_added.get(cur_file, 0) + 1
+                if lockfile_added[cur_file] > 300:
+                    return False, f"[REPUTATION GATE] Bloated lockfile `{cur_file}` (+{lockfile_added[cur_file]} lines) — revert unrelated lockfile churn!"
+
     return True, "ok"
 
 
@@ -294,6 +324,11 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
 
     if not diff_txt:
         print(f"⚠️ Ни в `{sbox}`, ни в воркере `bounty-builder-sandbox:{bounty_id}` нет изменений (`git diff` пуст). Сначала внеси патч и прогони тесты!")
+        return 1
+
+    ok_final, final_reason = _validate_safe_unified_diff(diff_txt)
+    if not ok_final:
+        print(f"⛔ [QUALITY / TRUST GATE BLOCK] Патч отклонён до упаковки: {final_reason}")
         return 1
 
     patch_path = STAGED_DIR / f"{bounty_id}.patch"

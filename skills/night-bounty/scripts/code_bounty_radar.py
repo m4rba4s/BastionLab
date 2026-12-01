@@ -38,13 +38,20 @@ AMOUNT_K_RX = re.compile(r"\$\s?([0-9]{1,2}(?:\.[0-9])?)\s?[kK]\b")
 AMOUNT_USD_RX = re.compile(r"\b([0-9]{2,5})\s?(?:USD|USDC)\b", re.IGNORECASE)
 SCAM_REPO_PATTERNS = re.compile(
     r"(bounty-plaza|ies-boilerroom|securebananalabs|unsafelabs|solana-agent-bounties|"
-    r"bounty-pipeline|airdrop|casino|drainer|crack|cheat)",
+    r"clankernation|bounty-pipeline|airdrop|casino|drainer|crack|cheat)",
     re.IGNORECASE,
 )
 SKIP_LABEL_PATTERNS = re.compile(
     r"(rewarded|completed|claimed|ai agent friendly|ai only allowed|⏸️ hold|\bhold\b)",
     re.IGNORECASE,
 )
+ACTIVE_BOUNTY_LABEL_RX = re.compile(
+    r"(bounty|💎|algora|polar|opire|reward|funded|paid|\$\s?[0-9]{2,})",
+    re.IGNORECASE,
+)
+_MIN_LEGIT_STARS = 100
+_MAX_ISSUE_COMMENTS = 15
+_MAX_REPO_STALE_DAYS = 90
 
 POISON_BUILD_FILES = ("build.rs", "setup.py", "pyproject.toml", "Makefile", "CMakeLists.txt", "package.json", "config.toml")
 POISON_PATTERNS = re.compile(
@@ -53,6 +60,18 @@ POISON_PATTERNS = re.compile(
     r"rustc-wrapper|preinstall|postinstall.*(?:curl|wget|bash|sh\s+-c|nc\s+))",
     re.IGNORECASE,
 )
+
+
+def _is_repo_fresh(pushed_at: str, max_days: int = _MAX_REPO_STALE_DAYS) -> bool:
+    if not pushed_at:
+        return True
+    try:
+        import datetime as _dt
+        dt = _dt.datetime.fromisoformat(pushed_at.replace("Z", "+00:00"))
+        age_days = (_dt.datetime.now(_dt.timezone.utc) - dt).days
+        return age_days <= max_days
+    except Exception:
+        return True
 
 
 def _gh_token() -> str:
@@ -171,18 +190,23 @@ def _worker_clone(clone_url: str, workspace_id: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
-def scan_code_bounties(lang_filter: str = "", min_usd: int = 50, limit: int = 10) -> list[dict[str, Any]]:
+def scan_code_bounties(
+    lang_filter: str = "",
+    min_usd: int = 50,
+    limit: int = 10,
+    min_stars: int = _MIN_LEGIT_STARS,
+) -> list[dict[str, Any]]:
     submitted_map = _load_submitted_bounty_map()
     queries = [
         (
-            'is:issue is:open no:assignee commenter:algora-pbc[bot] -label:"💰 Rewarded" '
-            '-user:SecureBananaLabs -user:UnsafeLabs '
-            '("100 bounty" OR "200 bounty" OR "250 bounty" OR "500 bounty" OR "1,000 bounty") '
-            'sort:updated-desc'
+            'is:issue is:open no:assignee label:"💎 Bounty" -label:"💰 Rewarded" '
+            '-user:SecureBananaLabs -user:UnsafeLabs -user:IES-BoilerRoom -user:ClankerNation '
+            'comments:<16 sort:updated-desc'
         ),
         (
-            'is:issue is:open no:assignee label:"💎 Bounty" -label:"💰 Rewarded" '
-            '-user:SecureBananaLabs -user:UnsafeLabs -user:IES-BoilerRoom comments:<45 sort:updated-desc'
+            'is:issue is:open no:assignee label:bounty -label:"💰 Rewarded" '
+            '-user:SecureBananaLabs -user:UnsafeLabs -user:IES-BoilerRoom -user:ClankerNation '
+            'comments:<16 sort:updated-desc'
         ),
     ]
     if lang_filter:
@@ -192,7 +216,7 @@ def scan_code_bounties(lang_filter: str = "", min_usd: int = 50, limit: int = 10
     for q in queries:
         enc = urllib.parse.quote(q)
         try:
-            data = _gh_get(f"https://api.github.com/search/issues?q={enc}&per_page=20")
+            data = _gh_get(f"https://api.github.com/search/issues?q={enc}&per_page=25")
             for it in data.get("items") or []:
                 url = str(it.get("html_url") or "")
                 if url and "/issues/" in url and url not in raw_items:
@@ -213,9 +237,16 @@ def scan_code_bounties(lang_filter: str = "", min_usd: int = 50, limit: int = 10
         if it.get("assignee") or it.get("assignees") or it.get("pull_request"):
             continue
 
+        comments = int(it.get("comments") or 0)
+        if comments > _MAX_ISSUE_COMMENTS:
+            continue
+
         label_names = [str(l.get("name") or "") for l in (it.get("labels") or []) if isinstance(l, dict)]
         labels_joined = " | ".join(label_names)
         if SKIP_LABEL_PATTERNS.search(labels_joined):
+            continue
+        # Require an active bounty label so issues whose bounty was removed (e.g. labels=[]) are skipped!
+        if not ACTIVE_BOUNTY_LABEL_RX.search(labels_joined):
             continue
 
         repo_api_url = str(it.get("repository_url") or "")
@@ -232,7 +263,7 @@ def scan_code_bounties(lang_filter: str = "", min_usd: int = 50, limit: int = 10
         if "manual pull requests from human engineers are not reviewed" in body.lower():
             continue
 
-        # Verify repo legitimacy first (stars >= 15, not fork, not archived)
+        # Verify repo legitimacy (stars >= 100, active within 90d, not fork/archived, not slop-farm)
         if repo_slug not in repo_cache:
             if len(repo_cache) >= max_repo_calls:
                 continue
@@ -247,10 +278,16 @@ def scan_code_bounties(lang_filter: str = "", min_usd: int = 50, limit: int = 10
         stars = int(rmeta.get("stargazers_count") or 0)
         is_fork = bool(rmeta.get("fork"))
         archived = bool(rmeta.get("archived"))
+        open_issues = int(rmeta.get("open_issues_count") or 0)
+        pushed_at = str(rmeta.get("pushed_at") or "")
         lang = str(rmeta.get("language") or "Multi")
         size_kb = int(rmeta.get("size") or 0)
 
-        if is_fork or archived or stars < 15:
+        if is_fork or archived or stars < min_stars:
+            continue
+        if not _is_repo_fresh(pushed_at):
+            continue
+        if open_issues > 500 and stars < 250:
             continue
 
         title = str(it.get("title") or "")
@@ -261,9 +298,8 @@ def scan_code_bounties(lang_filter: str = "", min_usd: int = 50, limit: int = 10
         if usd < min_usd:
             continue
 
-        comments = int(it.get("comments") or 0)
         lang_bonus = 25 if lang.lower() in ("rust", "c", "c++", "go", "python") else 8
-        competition_penalty = min(35, comments // 3)
+        competition_penalty = min(35, comments * 2)
         score = min(130, (usd // 10) + lang_bonus + min(30, stars // 150) - competition_penalty)
 
         verified.append({

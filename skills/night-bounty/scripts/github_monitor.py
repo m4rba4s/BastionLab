@@ -240,7 +240,7 @@ def _discover_tracked_prs(token: str = "", self_login: str = "") -> list[dict[st
     submitted = _load_json(SUBMITTED_JSON, [])
     if isinstance(submitted, list):
         for item in submitted:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or item.get("status") == "CLOSED_CLEANUP":
                 continue
             m = _PR_URL_RX.match(str(item.get("pr_url") or ""))
             if m:

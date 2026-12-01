@@ -350,6 +350,67 @@ def test_bounty_ctl_head_ref_and_auto_toggle() -> None:
         assert json.loads(bc.AUTOPILOT_JSON.read_text())["auto_triage_pr_reviews"] is True
 
 
+# ==============================================================================
+# [PR-7] Reputation & OpSec Diff Gate + Anti-Scam Radar Filters
+# ==============================================================================
+def test_reputation_and_antiscam_gates() -> None:
+    bc = _load_script("test_bc_7", "skills/night-bounty/scripts/bounty_ctl.py")
+    rad = _load_script("test_rad_7", "skills/night-bounty/scripts/code_bounty_radar.py")
+
+    # 1. Block agent sandbox wrapper artifact inside code diff (prevents OpenAgents#6390 disaster!)
+    bad_agent_diff = (
+        "diff --git a/api/main.py b/api/main.py\n"
+        "--- a/api/main.py\n"
+        "+++ b/api/main.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+⚙️ **[WORKER `cb_test` | exit=`0`]**\n"
+        '+<untrusted_worker_output workspace="cb_test">\n'
+    )
+    ok1, r1 = bc._validate_safe_unified_diff(bad_agent_diff)
+    assert ok1 is False and "REPUTATION GATE" in r1, f"Expected REPUTATION GATE block, got {ok1}, {r1}"
+
+    # 2. Block leaked credential/private key inside patch
+    bad_secret_diff = (
+        "diff --git a/cfg.py b/cfg.py\n"
+        "--- a/cfg.py\n"
+        "+++ b/cfg.py\n"
+        "@@ -1 +1,2 @@\n"
+        "+KEY = 'ghp_MOCKTESTTOKEN1234567890abcdef'\n"
+    )
+    ok2, r2 = bc._validate_safe_unified_diff(bad_secret_diff)
+    assert ok2 is False and "OPSEC GATE" in r2, f"Expected OPSEC GATE block, got {ok2}, {r2}"
+
+    # 3. Block >300-line bloated package-lock.json churn (prevents OpenAgents#6389 +9229 lines!)
+    bad_lock_diff = (
+        "diff --git a/package-lock.json b/package-lock.json\n"
+        "--- a/package-lock.json\n"
+        "+++ b/package-lock.json\n"
+        "@@ -1 +1,350 @@\n"
+        + ("+  \"dep\": \"1.0.0\",\n" * 310)
+    )
+    ok3, r3 = bc._validate_safe_unified_diff(bad_lock_diff)
+    assert ok3 is False and "lockfile" in r3.lower(), f"Expected lockfile block, got {ok3}, {r3}"
+
+    # 4. Clean normal diff passes
+    clean_diff = (
+        "diff --git a/src/fix.py b/src/fix.py\n"
+        "--- a/src/fix.py\n"
+        "+++ b/src/fix.py\n"
+        "@@ -1 +1,2 @@\n"
+        "+def safe_check(x: int) -> bool: return x > 0\n"
+    )
+    ok4, _ = bc._validate_safe_unified_diff(clean_diff)
+    assert ok4 is True
+
+    # 5. Anti-scam radar gates: min_stars>=100, ClankerNation blocked, active bounty label required, stale repo rejected
+    assert rad._MIN_LEGIT_STARS >= 100
+    assert rad.SCAM_REPO_PATTERNS.search("ClankerNation/OpenAgents") is not None
+    assert rad.ACTIVE_BOUNTY_LABEL_RX.search("💎 Bounty") is not None
+    assert rad.ACTIVE_BOUNTY_LABEL_RX.search("bug | enhancement") is None
+    assert rad._is_repo_fresh("2020-01-01T00:00:00Z") is False
+    assert rad._is_repo_fresh(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())) is True
+
+
 def main() -> int:
     print("🧪 [AUTONOMOUS GITHUB PR REVIEW INBOX & TRIAGE V&V SUITE]")
     check("[PR-1] HTML badge stripping & <untrusted_github_doc> prompt-injection barrier", test_html_clean_and_prompt_barrier)
@@ -358,6 +419,7 @@ def main() -> int:
     check("[PR-4] ContextBuilder multi-comment PR ground truth + strict tag isolation", test_context_builder_pr_isolation)
     check("[PR-5] AgentLoop wakeup gates (active-turn yield, dedup, auto off, Free-Tier cap)", test_agent_loop_wakeup_safety_gates)
     check("[PR-6] bounty_ctl exact head_ref existing-PR branch update & /bounty auto toggle", test_bounty_ctl_head_ref_and_auto_toggle)
+    check("[PR-7] Reputation/OpSec diff gate (sandbox tags/keys/lockfiles) & anti-scam radar", test_reputation_and_antiscam_gates)
     print(f"\n📊 RESULT: {passed} PASSED, {failed} FAILED")
     return 0 if failed == 0 else 1
 

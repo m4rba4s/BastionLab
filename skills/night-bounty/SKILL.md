@@ -13,8 +13,9 @@ description: Двухконтурный автономный добытчик з
 # 1. Найти свежие открытые задачи с реальными выплатами (0 токенов, фильтр скам-клонов и сданных PR):
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py code
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py code rust
-# Снайпер свежих Help Wanted в Expensify/App ($250-$1,000, 0 токенов, Core API, авто-пуши каждые 20м):
+# Снайпер свежих External/Help Wanted в Expensify/App ($125-$1,000+, 0 токенов, Core API, авто-пуши каждые 20м):
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py expensify
+python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py expensify brief <issue_num>
 
 # 2. Склонировать задачу Worker-First в Fedora 44 `bounty-builder-sandbox` + авто-сгенерировать `<id>_BRIEF.md`:
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py stage 1

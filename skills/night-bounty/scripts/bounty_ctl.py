@@ -659,18 +659,21 @@ def cmd_auto(mode: str = "status") -> int:
 
 
 def cmd_night_cycle() -> int:
-    """Zero-token automated discovery sweep across BOTH contours (Code Bounties + Bug Bounties)."""
+    """Zero-token automated discovery sweep across ALL 3 contours (Code Bounties + Expensify Sniper + Bug Bounties)."""
     r1 = subprocess.run(
         ["python3", str(SCRIPT_DIR / "code_bounty_radar.py"), "scan", "--min-usd", "75", "--limit", "5"],
         capture_output=True, text=True, timeout=60,
+    )
+    r_exp = subprocess.run(
+        ["python3", str(SCRIPT_DIR / "expensify_sniper.py"), "scan", "--notify-tg"],
+        capture_output=True, text=True, timeout=30,
     )
     r2 = subprocess.run(
         ["python3", str(SCRIPT_DIR / "bug_bounty_scanner.py"), "--limit", "5"],
         capture_output=True, text=True, timeout=120,
     )
-    print(r1.stdout.strip())
-    print("\n" + ("─" * 44) + "\n")
-    print(r2.stdout.strip())
+    parts = [p.strip() for p in (r1.stdout, r_exp.stdout, r2.stdout) if p and p.strip()]
+    print(("\n\n" + ("─" * 44) + "\n\n").join(parts))
     return 0
 
 
@@ -690,6 +693,9 @@ def main() -> int:
         return subprocess.run(cmd).returncode
 
     if sub in ("expensify", "exp", "sniper"):
+        if rest and (rest[0].lower() == "brief" or rest[0].lstrip("#").isdigit()):
+            target = rest[1] if rest[0].lower() == "brief" and len(rest) > 1 else rest[0].lstrip("#")
+            return subprocess.run(["python3", str(SCRIPT_DIR / "expensify_sniper.py"), "brief", target]).returncode
         return subprocess.run(["python3", str(SCRIPT_DIR / "expensify_sniper.py"), "scan", *rest]).returncode
 
     if sub in ("bug", "bugs", "huntr", "cve"):
@@ -729,7 +735,7 @@ def main() -> int:
     print(
         "Доступные подкоманды `/bounty` (`Night Harvester`):\n"
         "• `/bounty status` — сводка обоих контуров (живые $$$ код-баунти + очередь на аппрув + сданные PR)\n"
-        "• `/bounty expensify` — 0-токенный снайпер свежих `$250-$1,000` задач `Expensify/App` (ранний proposal)\n"
+        "• `/bounty expensify [brief <num>]` — 0-токенный снайпер свежих `$125–$1,000+` задач `Expensify/App` и разбор конкуренции\n"
         "• `/bounty watch` — живой мониторинг ВСЕХ открытых PR на GitHub (включая авто-поиск по аккаунту)\n"
         "• `/bounty inbox` — сводный инбокс ВСЕХ ревью-комментов и упавших CI по открытым PR (`0` токенов)\n"
         "• `/bounty pr <owner/repo#num>` — полный разбор ревью, инлайн-комментов с `diff_hunk` и CI-ошибок\n"

@@ -1,0 +1,38 @@
+name: CI & OpSec Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-audit:
+    name: Syntax, OpSec Audit & Offline Security Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify Python syntax across all modules
+        run: python3 -m compileall -q .
+
+      - name: Verify Bash syntax across helper scripts
+        run: |
+          for f in scripts/*.sh; do
+            [ -f "$f" ] && bash -n "$f"
+          done
+
+      - name: Run Fail-Closed OpSec Credential & Secret Audit
+        run: python3 scripts/audit_release.py
+
+      - name: Run Standalone Zero-Container Security & Logic CI Suite
+        run: python3 tests/ci_smoke_suite.py

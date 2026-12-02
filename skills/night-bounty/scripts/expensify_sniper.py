@@ -267,14 +267,164 @@ def run_sniper(*, notify_tg: bool = False, quiet: bool = False, max_comments: in
     return ranked
 
 
+_EXPENSIFY_BOTS = frozenset({
+    "applause-bot[bot]",
+    "expensify-chore-bot[bot]",
+    "melvin-bot[bot]",
+    "melvinbot",
+    "github-actions[bot]",
+    "dependabot[bot]",
+})
+_UPWORK_URL_RX = re.compile(r"https://www\.upwork\.com/jobs/[A-Za-z0-9_~-]+")
+_CPLUS_ASSIGN_RX = re.compile(r"Contributor-plus team member[^@\n]*@([A-Za-z0-9_-]+)", re.IGNORECASE)
+_PROPOSAL_HDR_RX = re.compile(r"(?:^|\n)#{1,4}\s*proposal\b", re.IGNORECASE)
+_LINKED_PR_RX = re.compile(r"https://github\.com/Expensify/App/pull/(\d+)", re.IGNORECASE)
+
+
+def _wrap_untrusted_doc(label: str, text: str, max_chars: int = 1600) -> str:
+    safe = (text or "").replace("<untrusted_github_doc", "&lt;untrusted_github_doc").replace(
+        "</untrusted_github_doc>", "&lt;/untrusted_github_doc&gt;"
+    )
+    return f'<untrusted_github_doc source="{label}">\n{safe[:max_chars]}\n</untrusted_github_doc>'
+
+
+def summarize_expensify_brief(
+    issue: dict[str, Any],
+    comments: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Pure, zero-token extractor for Expensify/App proposal intelligence (separates bot noise from human proposals)."""
+    num = int(issue.get("number") or 0)
+    title = str(issue.get("title") or "")
+    m_usd = _USD_RX.search(title)
+    usd = int(m_usd.group(1).replace(",", "")) if m_usd else 0
+    labels = [str(l.get("name") or "") for l in (issue.get("labels") or []) if isinstance(l, dict)]
+    assignees = [str(a.get("login") or "") for a in (issue.get("assignees") or []) if isinstance(a, dict)]
+
+    upwork_url = ""
+    cplus_reviewer = ""
+    melvin_notes = ""
+    human_comments: list[dict[str, str]] = []
+    human_proposals = 0
+    linked_prs: list[str] = []
+
+    for c in comments or []:
+        if not isinstance(c, dict):
+            continue
+        user = str((c.get("user") or {}).get("login") or "")
+        low_u = user.lower()
+        body = str(c.get("body") or "")
+        if not upwork_url:
+            m_up = _UPWORK_URL_RX.search(body)
+            if m_up:
+                upwork_url = m_up.group(0)
+        if not cplus_reviewer:
+            m_cp = _CPLUS_ASSIGN_RX.search(body)
+            if m_cp:
+                cplus_reviewer = "@" + m_cp.group(1)
+        if low_u in ("melvinbot", "melvin-bot[bot]") and ("analysis" in body.lower() or "cause" in body.lower()):
+            melvin_notes = body[:1200]
+            continue
+        if low_u in _EXPENSIFY_BOTS or low_u.endswith("[bot]"):
+            continue
+        for pr_num in _LINKED_PR_RX.findall(body):
+            tag = f"#{pr_num}"
+            if tag not in linked_prs:
+                linked_prs.append(tag)
+        is_prop = bool(_PROPOSAL_HDR_RX.search(body))
+        if is_prop:
+            human_proposals += 1
+        human_comments.append({
+            "author": user,
+            "is_proposal": "yes" if is_prop else "no",
+            "excerpt": body.strip()[:400],
+        })
+
+    return {
+        "number": num,
+        "usd": usd,
+        "title": title,
+        "url": str(issue.get("html_url") or f"https://github.com/Expensify/App/issues/{num}"),
+        "labels": labels,
+        "assignees": assignees,
+        "cplus_reviewer": cplus_reviewer or (("@" + assignees[0]) if assignees else "unknown"),
+        "upwork_url": upwork_url,
+        "total_comments": len(comments or []),
+        "human_comments": human_comments,
+        "human_proposals": human_proposals,
+        "linked_prs": linked_prs,
+        "melvin_notes": melvin_notes,
+        "body": str(issue.get("body") or "")[:1800],
+    }
+
+
+def run_brief(issue_ref: str) -> int:
+    m_num = re.search(r"(\d{4,7})", str(issue_ref or ""))
+    if not m_num:
+        print("❌ Укажи номер задачи Expensify/App, например: `/bounty expensify brief 108581`")
+        return 1
+    num = int(m_num.group(1))
+    token = _read_env_key("GITHUB_TOKEN")
+    headers = {
+        "User-Agent": "BastionLab-ExpensifySniper/1.0",
+        "Accept": "application/vnd.github+json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    with urllib.request.urlopen(
+        urllib.request.Request(f"https://api.github.com/repos/Expensify/App/issues/{num}", headers=headers),
+        timeout=15,
+    ) as r1:
+        issue = json.loads(r1.read(2 * 1024 * 1024).decode("utf-8", "ignore"))
+    with urllib.request.urlopen(
+        urllib.request.Request(
+            f"https://api.github.com/repos/Expensify/App/issues/{num}/comments?per_page=30",
+            headers=headers,
+        ),
+        timeout=15,
+    ) as r2:
+        comments = json.loads(r2.read(2 * 1024 * 1024).decode("utf-8", "ignore"))
+
+    b = summarize_expensify_brief(issue, comments if isinstance(comments, list) else [])
+    if b["linked_prs"]:
+        verdict = f"⚠️ PR УЖЕ ПРИВЯЗАН ({', '.join(b['linked_prs'])}) — СКИП!"
+    elif b["human_proposals"] == 0:
+        verdict = "🔥 GREEN LIGHT (0 чужих proposals!)"
+    elif b["human_proposals"] <= 2:
+        verdict = f"⚡ WINNABLE ({b['human_proposals']} proposal)"
+    else:
+        verdict = f"⏳ CROWDED ({b['human_proposals']} proposals)"
+    print(f"🎯 **[EXPENSIFY PROPOSAL BRIEF | `Expensify/App#{b['number']}` | `${b['usd']}`]**")
+    print(f"• **Статус конкуренции:** {verdict} (всего комментов: `{b['total_comments']}`, людей: `{len(b['human_comments'])}`)")
+    print(f"• **C+ ревьюер:** `{b['cplus_reviewer']}` | **Лейблы:** `{', '.join(b['labels'])}`")
+    if b["upwork_url"]:
+        print(f"• **Upwork Job:** `{b['upwork_url']}`")
+    print(f"• **GitHub:** `{b['url']}`\n")
+    print(_wrap_untrusted_doc(f"Expensify/App#{b['number']}:body", b["body"], max_chars=1400))
+    if b["melvin_notes"]:
+        print("\n" + _wrap_untrusted_doc(f"Expensify/App#{b['number']}:melvin_clues", b["melvin_notes"], max_chars=900))
+    if b["human_comments"]:
+        joined = "\n---\n".join(
+            f"@{hc['author']} (proposal={hc['is_proposal']}): {hc['excerpt']}" for hc in b["human_comments"][:5]
+        )
+        print("\n" + _wrap_untrusted_doc(f"Expensify/App#{b['number']}:human_comments", joined, max_chars=1200))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="expensify_sniper.py")
     p.add_argument("cmd", nargs="?", default="scan")
+    p.add_argument("target", nargs="?", default="")
     p.add_argument("--notify-tg", action="store_true")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--max-comments", type=int, default=999)
     ns = p.parse_args(argv)
     try:
+        cmd = ns.cmd.lower()
+        if cmd == "brief":
+            return run_brief(ns.target)
+        if cmd.isdigit():
+            return run_brief(cmd)
         run_sniper(notify_tg=ns.notify_tg, quiet=ns.quiet, max_comments=ns.max_comments)
         return 0
     except Exception as exc:

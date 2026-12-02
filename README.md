@@ -2,13 +2,14 @@
 
 **Defense-in-Depth Multi-Container Autonomous Security & Cognitive R&D Laboratory**
 
+[![CI & OpSec Gate](https://github.com/m4rba4s/BastionLab/actions/workflows/ci.yml/badge.svg)](https://github.com/m4rba4s/BastionLab/actions/workflows/ci.yml)
 [![Architecture](https://img.shields.io/badge/Architecture-4--Container%20Isolated%20Stack-0f172a?style=flat-square)](#architecture)
 [![Sandbox](https://img.shields.io/badge/Sandbox-nftables%20%2B%20RO%20RootFS%20%2B%20SELinux%20:Z-16a34a?style=flat-square)](#security--trust-boundaries)
 [![Cognitive Bus](https://img.shields.io/badge/Cognitive%20Bus-Redis%20Lua%20%2B%20NetworkX%20ABC-2563eb?style=flat-square)](#1-cognitive--affective-engine-synapse-redis--affect-pid)
-[![Self-Tests](https://img.shields.io/badge/Self--Tests-49%2F49%20PASS-059669?style=flat-square)](#measured-verification--stress-benchmarks)
+[![Self-Tests](https://img.shields.io/badge/Self--Tests-89%2F89%20PASS-059669?style=flat-square)](#measured-verification--stress-benchmarks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-eab308?style=flat-square)](LICENSE)
 
-> **BastionLab** is an experimental, self-hosted multi-container laboratory for **autonomous security research, systems engineering (Rust, C/C++, Go, eBPF, RE/Z3), bug-bounty workflows, and cross-domain R&D synthesis** — combining container isolation, kernel-level egress filtering, adversarial Sidecar-to-Core RPC trust boundaries, single-owner Telegram ingress/egress lockdown, anti-amnesia deterministic operational state injection, an experimental Redis-backed affective controller, and reproducible zero-token security tooling.
+> **BastionLab** is an experimental, self-hosted multi-container laboratory for **autonomous security research, systems engineering (Rust, C/C++, Go, eBPF, RE/Z3), bug-bounty workflows, and cross-domain R&D synthesis** — combining container isolation, kernel-level egress filtering, adversarial Sidecar-to-Core RPC trust boundaries, single-owner Telegram ingress/egress lockdown, autonomous GitHub PR review triage, zero-token cron execution, anti-amnesia deterministic operational state injection, an experimental Redis-backed affective controller, and automated GitHub Actions OpSec CI.
 
 ---
 
@@ -41,30 +42,26 @@ Discrete turn-delta signature tracking prevents sliding-window integral windup, 
 - **`Anger >= 0.60` (`ANGER_PIVOT`)**: Caps `max_iterations` (`25 -> 10`) and enforces a strategy pivot to break repetitive tool-failure loops; active recovery damping releases the cap after clean tool execution.
 - **`Excitement >= 0.68` (`EXCITEMENT_FLOW`)**: Elevates reasoning effort on the default model tier without escalating to expensive flagship models.
 - **`Boredom >= 0.60` (`SERENDIPITY_MODE`)**: Triggers a zero-token background associative scan.
-- **Behavioral Adaptation (`ZINCRBY synapse:behavioral:tools`)**: Tracks tool success weights across sessions.
-- **Deterministic Anti-Amnesia State (`core_extensions/context.py`)**: Injects a `< 1 ms`, zero-token `[LIVE OPERATIONAL GROUND TRUTH]` snapshot on every turn directly from disk (submitted PR ledger, active builder sandboxes, fresh radar leads, ATS count) — preventing post-compaction hallucinations even across session resets or isolated background cron runs.
+- **Deterministic Anti-Amnesia State (`core_extensions/context.py` + `working_memory.py`)**: Injects a `< 1 ms`, zero-token `[LIVE OPERATIONAL GROUND TRUTH]` snapshot on every turn directly from disk (submitted PR ledger, PR review inbox, active builder sandboxes, fresh radar leads, pinned cross-model directives) — preventing post-compaction hallucinations across session resets or model switches.
 - **0.8 µs Graceful Fallback**: If `synapse-redis` is unreachable, [`synapse_redis.py`](core_extensions/synapse_redis.py) trips a 5-second negative circuit breaker and degrades transparently to pure-Python local decay ($\Delta_{\max} = 0.000000$ parity).
 
-### 2. 3-Tier Token-Gated Insight & Serendipity Funnel (`skills/synapse-insight`)
-- **L0 (`0` tokens)**: Pipelined Redis Streams (`synapse:events`), `SET NX EX` deduplication, and tag indexing.
-- **L1 (`0` tokens)**: Redis `SINTER` cross-pollination between portfolio tags and live opportunities + **NetworkX Swanson's ABC structural-hole bridging** (2-hop concept bridges weighted by betweenness centrality), committed via atomic ZSET staging `RENAME`.
-- **L2 (Token-Gated, `score >= 0.72`)**: Synthesizes high-scoring bridges into `research/INSIGHTS.md` behind an `<untrusted_external_signal>` prompt-injection sanitization boundary.
+### 2. Zero-Token Cron Fast-Path & Free-Tier Quota Self-Healing
+- **Fail-Closed Zero-Token Cron Execution (`core_extensions/agent_loop.py`)**: Scheduled maintenance/discovery jobs invoking allowlisted scripts strictly inside `<workspace>/skills/` execute directly via `create_subprocess_exec` (zero shell, zero LLM tokens) — saving `~1M+` background tokens/day.
+- **Billing & Quota Resilience (`key_tier.py`, `quota_doctor.py`, `fallback_provider.py`)**: Hot-swappable `Free Tier <-> Paid Tier` API key vault, `0 ms` skip for `limit: 0` Free-Tier-locked endpoints, automatic `HTTP 402/429` failover (`402 Auto-Shield`), and exception secret redaction.
 
 ### 3. Isolated Fedora 44 Polyglot Builder (`bounty_worker/` + `/worker`)
 - Native **Fedora 44** build environment (`rustc/cargo`, `clang/lld`, `gcc`, `cmake/ninja`, `go`, `python3/pytest`, `nodejs/npm`, `ripgrep`) running all build/test jobs under unprivileged `builder` (`uid=1000`, `CapEff=0`, `read_only: true` rootfs, `RLIMIT_FSIZE=256MB`, `RLIMIT_CORE=0`, `killpg` timeout reaping).
-- **Worker-First Heavy Repo Staging**: `/bounty stage` clones heavy monorepos (`> 100 MB`) directly into `bounty-builder-sandbox` (`worker_only` mode) instead of hitting Core's `/tmp` size cap, while enforcing an immutable `submitted_bounties.json` anti-duplicate ledger.
+- **Worker-First Heavy Repo Staging & Reputation/OpSec Diff Gate**: `/bounty stage` clones heavy monorepos directly into `bounty-builder-sandbox`, while `bounty_ctl.py` enforces an unconditional diff gate blocking symlinks, `.git/hooks`, C-quoted octal paths, binary patches, sandbox wrapper artifacts, leaked credentials, and >300-line lockfile churn.
 - **Container-NetNS `nftables` Egress Firewall**: Drops outbound traffic from `uid=1000` to RFC1918 LAN, Docker bridge/host gateways, Tailscale CGNAT (`100.64.0.0/10`), and local `workerd` RPC (`127.0.0.0/8:18798`), while allowing public package registries and unit-test loopback servers.
 - **TOCTOU Symlink Defense**: Rejects symlink path components and opens RPC file I/O strictly with `O_NOFOLLOW` + `S_ISREG`.
 
-### 4. Anti-Detect Browser Sandbox (`browser_sandbox/` + `/browse`)
-- Isolated **Patchright + Xvfb** sidecar (`~47 MB` hibernated RSS) with post-connect `response.server_addr()` DNS-rebinding checks, WebRTC UDP leak mitigation, hidden prompt-injection DOM stripping, smart Pillow tall-screenshot photo-album slicing (`send_tg_file.py` with `40 MP` decompression-bomb fail-closed guard), and mandatory **Two-Phase Human Approval** before submitting external forms.
+### 4. Autonomous GitHub PR Review Inbox, Expensify Sniper & Security Tooling (`skills/`)
+- **Autonomous PR Review Inbox & Quota-Safe Auto-Triage (`skills/night-bounty/scripts/github_monitor.py`)**: Polls all open PRs every 20m at `0` LLM tokens, aggregates reviews + inline `file:line`/`diff_hunk` + failed CI logs into `0600` `<untrusted_github_doc>`-isolated dossiers, deduplicates by fingerprint, and updates existing PR branches (`head_ref`) cleanly under two-phase human approval.
+- **Zero-Token `Expensify/App` Core-API Sniper (`expensify_sniper.py`)**: Monitors live `External` + `Help Wanted` paid bounties (`$125–$1,000+`) using `0` Search API quota and `0` LLM tokens, separates bot noise from real human proposals, and detects pre-linked PRs via `/bounty expensify brief <num>`.
+- **High-Precision Static & AST Security Tooling (`bug_bounty_scanner.py`, `ast-hunter`, `elf-reverser`, `bounty-recon`)**: Extension-scoped sink scanning with false-positive elimination, Zip-Slip/SSTI detection, Tree-sitter AST memory-safety analysis, and Keystone/Capstone/Unicorn/Z3 reverse-engineering helpers.
 
-### 5. Zero-Token Security & RE Tooling (`skills/`)
-- **`ast-hunter`**: Multi-language Tree-sitter 0-day AST pattern hunter (C/C++/Rust/Python/Go/JS).
-- **`elf-reverser`**: Keystone assembler, Capstone disassembler, Unicorn CPU emulator, Z3 BitVec64 MBA deobfuscator, and C++20 entropy accelerator (`jenny_accel.cpp`).
-- **`night-bounty`**: GitHub/Algora paid code-bounty radar (with anti-scam, immutable `submitted_bounties.json` anti-duplicate lock & `build.rs`/`setup.py` backdoor screening) + Huntr/OSS remote sink scanner, synced Worker-First over validated diff RPC to `bounty-builder-sandbox`.
-- **`bounty-recon`**: Passive attack-surface & subdomain takeover reconnaissance.
-- **Billing & Key Resilience (`key_tier.py`)**: Hot-swappable `Free Tier <-> Paid Tier` API key switcher with automatic `HTTP 402` failover (`402 Auto-Shield`) and exception secret redaction.
+### 5. Anti-Detect Browser Sandbox (`browser_sandbox/` + `/browse`)
+- Isolated **Patchright + Xvfb** sidecar (`~47 MB` hibernated RSS) with post-connect `response.server_addr()` DNS-rebinding checks, WebRTC UDP leak mitigation, hidden prompt-injection DOM stripping, **Auto-Rehydrate** against stale/hibernated sessions (eliminating `HTTP 410/404`), 7-day approval TTL, duplicate `(company, role)` shield, and mandatory **Two-Phase Human Approval** (plus opt-in clean-form autopilot).
 
 ---
 
@@ -76,19 +73,18 @@ See [`SECURITY.md`](SECURITY.md) for the full containment architecture, **Sideca
 
 ## Measured Verification & Stress Benchmarks
 
-Self-tested with 4 automated zero-token suites in [`tests/`](tests/):
+Self-tested across **10 automated zero-token V&V and CI suites (`89/89` assertions)** in [`tests/`](tests/):
 
 | Contour | Verification Test | Measured Result | Status |
 | :--- | :--- | :--- | :---: |
-| **`TG-LOCKDOWN`** | Single-owner Telegram fortress (`tests/telegram_lockdown_suite.py`): 2FA `id\|username` (AND), username theft, bot pre-queue drop, `via_bot`/channel spoof, group auto-leave + `my_chat_member`, silent-drop without pairing, outbound `chat_id` guard, forwarded bot prompt barrier | **11/11** assertions passed in **`54.4 ms`** (`0` replies to strangers, `0` bot buffer allocs) | PASS |
-| **`SIDECAR-TO-CORE`** | Adversarial mock compromised sidecars (`tests/trust_boundary_suite.py`): 9 malicious `git apply` diffs (symlinks/hooks/C-quoted octal `"\056git"`/traversal/binary), tag breakouts, 3MB/13MB OOM floods, malicious RESP2 frames (`$99M`/`*99K`/depth-25/70KB line), fake PNG + 81MP decompression bomb, `bounty_id` traversal | **7/7** attack classes blocked fail-closed in **`1.82 s`** (`0` escapes, `0` OOM) | PASS |
-| **`SEC-REDIS`** | `NOAUTH` / `WRONGPASS` + `read_only` rootfs + `11/11` disabled admin cmds (`CONFIG`/`FLUSHALL`/`MODULE`/`SHUTDOWN`) | 100% blocked | PASS |
-| **`CHAOS-BREAKER`** | 100 consecutive calls during Redis outage + Lua vs Python $e^{-\lambda t}$ parity | **`0.082 ms`** total (**`0.8 µs/call`**), $\Delta_{\max} = 0.000000$ | PASS |
-| **`STRESS-REDIS`** | 16 threads $\times$ 25 cycles (`800+` ops + 10KB UTF-8) + `pipeline(30)` benchmark | `0` errors, `p50 = 0.77–1.39 ms`, **`7.9–9.6x`** pipeline speedup | PASS |
-| **`AFFECT-PID`** | `4x` unchanged history anti-windup -> `3` tool errors (`ANGER_PIVOT`) -> clean recovery | `0.0000` windup, `25 -> 10 -> 25` iterations | PASS |
-| **`WORKER-EGRESS`** | Live `uid=1000` socket probes against Host-GW, LAN, Tailscale & Loopback `:18798` + public HTTPS test | All internal targets **DROPPED**, `CapEff = 0`, public HTTPS `200 OK` | PASS |
-| **`WORKER-CHAOS`** | Symlink escapes (`O_NOFOLLOW`), 300MB disk bomb (`RLIMIT_FSIZE`), hung process group (`killpg`) | Symlinks `HTTP 400`, disk bomb killed at `256 MB` (`exit=153`), `0` zombies | PASS |
-| **`WORKER-STRESS`** | 4 concurrent parallel builds (`Rust 1.100` + `Clang++ 22` + `Go 1.26` + `Pytest 3.14` + `Node 22`) | All 4 passed in **`450 ms`** wall-time; graceful `SIGTERM` restart **`1.14 s`** | PASS |
+| **`GITHUB-CI`** | Standalone zero-container CI suite (`tests/ci_smoke_suite.py` + `scripts/audit_release.py` + `compileall` via `.github/workflows/ci.yml`) | **7/7** security, OpSec, diff-gate, sniper & redaction checks in **`< 0.5 s`** | PASS |
+| **`PR-AUTONOMY`** | Autonomous GitHub PR Review Inbox, `<untrusted_github_doc>` isolation, wakeup quota gates, Reputation/OpSec diff gate, Expensify sniper & scanner FP shield (`tests/pr_review_autonomy_vv_suite.py`) | **8/8** assertions passed (`0` leaked sandbox tags, `0` Rust `fn exec` FPs) | PASS |
+| **`QUOTA-HEAL`** | Free-Tier `limit: 0` `0 ms` bypass, fail-closed zero-token cron fast-path confinement, key-tier redaction (`tests/test_quota_self_healing.py`) | **8/8** assertions passed | PASS |
+| **`ATS-REHYDRATE`** | ATS auto-rehydrate on `410/404`, 7-day TTL, duplicate `(company, role)` shield, zero-token approve (`tests/ats_rehydrate_and_approve_vv_suite.py`) | **7/7** assertions passed | PASS |
+| **`TG-LOCKDOWN`** | Single-owner Telegram fortress (`tests/telegram_lockdown_suite.py`): 2FA `id\|username` (AND), username theft, bot pre-queue drop, group auto-leave, silent-drop, outbound `chat_id` guard, forwarded prompt barrier | **11/11** assertions passed in **`54.4 ms`** (`0` replies to strangers) | PASS |
+| **`SIDECAR-TO-CORE`** | Adversarial mock compromised sidecars (`tests/trust_boundary_suite.py`): 9 malicious `git apply` diffs, tag breakouts, OOM floods, malicious RESP2 frames, 81MP decompression bomb, `bounty_id` traversal | **7/7** attack classes blocked fail-closed in **`1.82 s`** (`0` escapes) | PASS |
+| **`PROXY-MEMORY`** | Proxy inspector (`tests/proxy_inspector_vv_suite.py`) + anti-amnesia working memory & bounty ledger (`tests/memory_and_bounty_vv_suite.py`) | **20/20** assertions passed (`12/12` + `8/8`) | PASS |
+| **`COMBAT-STACK`** | End-to-end Redis/Affect/Worker/Browser combat, chaos & stress benchmarks (`tests/combat_vv_suite.py`, `tests/worker_vv_suite.py`): `nftables` egress drops, `O_NOFOLLOW`, `RLIMIT_FSIZE`, `0.8 µs` breaker | **21/21** assertions passed (`450 ms` 4-language parallel build) | PASS |
 
 ---
 
@@ -98,19 +94,17 @@ Self-tested with 4 automated zero-token suites in [`tests/`](tests/):
 git clone https://github.com/m4rba4s/BastionLab.git
 cd BastionLab
 
-# 1. Configure primary credentials
+# 1. Run the standalone zero-container CI & OpSec suite right away (0 Docker, 0 LLM tokens)
+python3 scripts/audit_release.py
+python3 tests/ci_smoke_suite.py
+
+# 2. Configure primary credentials
 cp .env.example .env && chmod 600 .env
 # Edit .env and set GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_USER_ID, TELEGRAM_USERNAME
 
-# 2. Auto-generate 256-bit internal IPC tokens (0600), copy bundled skills,
+# 3. Auto-generate 256-bit internal IPC tokens (0600), copy bundled skills,
 #    build all containers (overlaying core_extensions/), and wire IPC bridges
 ./scripts/bootstrap.sh
-
-# 3. Run the adversarial Sidecar-to-Core trust-boundary test suite (0 LLM tokens)
-python3 tests/trust_boundary_suite.py
-
-# 4. Run the generic credential release audit before pushing any changes
-python3 scripts/audit_release.py
 ```
 
 ---

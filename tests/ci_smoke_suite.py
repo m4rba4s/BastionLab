@@ -160,6 +160,25 @@ def test_key_tier_secret_redaction() -> None:
     assert redacted.count("[REDACTED_SECRET]") == 3
 
 
+def test_executive_pulse_formatting() -> None:
+    ep = _load("ci_exec_pulse", "skills/host-ops/scripts/executive_pulse.py")
+    snap = {
+        "utc_stamp": "2026-12-02 07:30 UTC",
+        "sidecars": {
+            "browser": {"online": True, "rss_mb": 41.6},
+            "redis": {"online": True, "keys": 242},
+            "worker": {"online": True, "rss_mb": 17.5, "disk_free_gb": 500.0, "ws_count": 2},
+        },
+        "backup": {"name": "jenny_state_2026-12-02.tar.gz", "size_mb": 6.8, "count": 7},
+        "quota": {"tier": "free", "incidents_24h": 0, "pr_auto_on": True, "pr_wakes_today": 1, "pr_wakes_cap": 4, "ats_auto_on": False},
+        "prs": {"open": [{"slug": "org/repo#1", "ci_state": "SUCCESS", "failed_checks": 0, "human_feedback": 0}], "pending_triage": 0},
+        "bounties": {"expensify_fresh_count": 1, "expensify_top": [{"usd": 250, "number": 99999, "comments": 4, "age_hours": 1.2, "title": "[$250] Fix UI"}], "code_radar_count": 2, "staged_patches": 1},
+        "ats": {"sent_total": 10, "pending_approval": 1},
+    }
+    txt = ep.build_pulse_report(snap)
+    assert "EXECUTIVE PULSE" in txt and "242 keys" in txt and "org/repo#1" in txt and "$250" in txt and "10" in txt
+
+
 def main() -> int:
     print("🧪 [BASTIONLAB STANDALONE ZERO-CONTAINER CI SUITE]")
     check("[CI-1] Fail-closed OpSec release audit (0 leaked credentials)", test_opsec_release_audit)
@@ -169,6 +188,7 @@ def main() -> int:
     check("[CI-5] Bug-bounty scanner false-positive shield", test_bug_bounty_scanner_fp_shield)
     check("[CI-6] GitHub PR HTML cleaning & <untrusted_github_doc> isolation", test_github_pr_prompt_isolation)
     check("[CI-7] Key-tier exception secret redaction", test_key_tier_secret_redaction)
+    check("[CI-8] Zero-token Executive Pulse briefing renderer", test_executive_pulse_formatting)
     print(f"\n📊 CI RESULT: {passed} PASSED, {failed} FAILED")
     return 0 if failed == 0 else 1
 

@@ -729,11 +729,16 @@ def main() -> int:
     if sub == "cancel" and rest:
         return cmd_cancel(rest[0])
 
+    if sub in ("pulse", "briefing", "morning"):
+        pulse_script = WORKSPACE / "skills" / "host-ops" / "scripts" / "executive_pulse.py"
+        return subprocess.run(["python3", str(pulse_script), *rest]).returncode
+
     if sub in ("sweep", "night", "hunt"):
         return cmd_night_cycle()
 
     print(
         "Доступные подкоманды `/bounty` (`Night Harvester`):\n"
+        "• `/bounty pulse` — 0-токенная утренняя/мгновенная сводка всего стека, PR, квот, баунти и ATS\n"
         "• `/bounty status` — сводка обоих контуров (живые $$$ код-баунти + очередь на аппрув + сданные PR)\n"
         "• `/bounty expensify [brief <num>]` — 0-токенный снайпер свежих `$125–$1,000+` задач `Expensify/App` и разбор конкуренции\n"
         "• `/bounty watch` — живой мониторинг ВСЕХ открытых PR на GitHub (включая авто-поиск по аккаунту)\n"

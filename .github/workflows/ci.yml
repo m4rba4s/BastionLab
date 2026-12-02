@@ -22,8 +22,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Run Fail-Closed OpSec Credential & Secret Audit
+        run: python3 -B scripts/audit_release.py
+
       - name: Verify Python syntax across all modules
-        run: python3 -m compileall -q .
+        run: |
+          python3 -m compileall -q .
+          find . -name "__pycache__" -type d -exec rm -rf {} +
 
       - name: Verify Bash syntax across helper scripts
         run: |
@@ -31,8 +36,5 @@ jobs:
             [ -f "$f" ] && bash -n "$f"
           done
 
-      - name: Run Fail-Closed OpSec Credential & Secret Audit
-        run: python3 scripts/audit_release.py
-
       - name: Run Standalone Zero-Container Security & Logic CI Suite
-        run: python3 tests/ci_smoke_suite.py
+        run: python3 -B tests/ci_smoke_suite.py

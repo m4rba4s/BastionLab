@@ -689,6 +689,9 @@ def main() -> int:
             cmd.extend(["--lang", lang])
         return subprocess.run(cmd).returncode
 
+    if sub in ("expensify", "exp", "sniper"):
+        return subprocess.run(["python3", str(SCRIPT_DIR / "expensify_sniper.py"), "scan", *rest]).returncode
+
     if sub in ("bug", "bugs", "huntr", "cve"):
         return subprocess.run(["python3", str(SCRIPT_DIR / "bug_bounty_scanner.py"), *rest]).returncode
 
@@ -726,6 +729,7 @@ def main() -> int:
     print(
         "Доступные подкоманды `/bounty` (`Night Harvester`):\n"
         "• `/bounty status` — сводка обоих контуров (живые $$$ код-баунти + очередь на аппрув + сданные PR)\n"
+        "• `/bounty expensify` — 0-токенный снайпер свежих `$250-$1,000` задач `Expensify/App` (ранний proposal)\n"
         "• `/bounty watch` — живой мониторинг ВСЕХ открытых PR на GitHub (включая авто-поиск по аккаунту)\n"
         "• `/bounty inbox` — сводный инбокс ВСЕХ ревью-комментов и упавших CI по открытым PR (`0` токенов)\n"
         "• `/bounty pr <owner/repo#num>` — полный разбор ревью, инлайн-комментов с `diff_hunk` и CI-ошибок\n"

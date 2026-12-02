@@ -772,6 +772,16 @@ def cmd_check(*, notify_tg: bool = False, quiet_if_clean: bool = False) -> int:
         tg_msg += "\n\n👉 Все комменты: `/bounty inbox` | Детали: `/bounty pr <owner/repo#num>`"
         _send_tg_text(tg_msg)
 
+    # Zero-token Expensify/App $250-$1,000 early-proposal sniper (+1 Core API call every 20m)
+    if notify_tg:
+        try:
+            if str(SCRIPT_DIR) not in sys.path:
+                sys.path.insert(0, str(SCRIPT_DIR))
+            import expensify_sniper
+            expensify_sniper.run_sniper(notify_tg=True, quiet=True)
+        except Exception:
+            pass
+
     if quiet_if_clean and not deltas and not pending_triage:
         return 0
 

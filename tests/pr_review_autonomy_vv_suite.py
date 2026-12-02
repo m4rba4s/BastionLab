@@ -411,6 +411,59 @@ def test_reputation_and_antiscam_gates() -> None:
     assert rad._is_repo_fresh(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())) is True
 
 
+# ==============================================================================
+# [PR-8] Expensify Sniper Filtering & Bug-Bounty Scanner False-Positive Shield
+# ==============================================================================
+def test_expensify_sniper_and_scanner_precision() -> None:
+    import datetime as _dt
+    es = _load_script("test_es_8", "skills/night-bounty/scripts/expensify_sniper.py")
+    bb = _load_script("test_bb_8", "skills/night-bounty/scripts/bug_bounty_scanner.py")
+
+    now = _dt.datetime(2026, 12, 2, 6, 0, tzinfo=_dt.timezone.utc)
+    sample = [
+        {
+            "number": 1001, "title": "[$500] Fresh low-competition bug", "comments": 4,
+            "created_at": "2026-12-02T04:00:00Z", "html_url": "https://github.com/Expensify/App/issues/1001",
+            "labels": [{"name": "External"}, {"name": "Daily"}], "assignees": [{"login": "cplus_reviewer"}],
+        },
+        {
+            # Duplicate across External + Help Wanted queries must be deduplicated
+            "number": 1001, "title": "[$500] Fresh low-competition bug", "comments": 4,
+            "created_at": "2026-12-02T04:00:00Z", "html_url": "https://github.com/Expensify/App/issues/1001",
+            "labels": [{"name": "External"}, {"name": "Help Wanted"}], "assignees": [{"login": "cplus_reviewer"}],
+        },
+        {
+            "number": 1002, "title": "[$250] Crowded old bug", "comments": 45,
+            "created_at": "2026-11-25T04:00:00Z", "html_url": "https://github.com/Expensify/App/issues/1002",
+            "labels": [{"name": "External"}, {"name": "Help Wanted"}], "assignees": [{"login": "cplus_reviewer"}],
+        },
+        {
+            "number": 1003, "title": "[$250] Under review — skip", "comments": 3,
+            "created_at": "2026-12-02T05:00:00Z", "html_url": "https://github.com/Expensify/App/issues/1003",
+            "labels": [{"name": "External"}, {"name": "Help Wanted"}, {"name": "Reviewing"}], "assignees": [{"login": "cplus"}],
+        },
+        {
+            "number": 1004, "title": "[$250] Contributor already hired (3 assignees) — skip", "comments": 5,
+            "created_at": "2026-12-02T05:00:00Z", "html_url": "https://github.com/Expensify/App/issues/1004",
+            "labels": [{"name": "External"}],
+            "assignees": [{"login": "staff"}, {"login": "cplus"}, {"login": "hired_dev"}],
+        },
+    ]
+    ranked = es.filter_expensify_issues(sample, now_dt=now)
+    assert [r["number"] for r in ranked] == [1001, 1002], f"Bad sniper rank: {ranked}"
+    assert ranked[0]["fresh_winnable"] is True and ranked[1]["fresh_winnable"] is False
+
+    # Verify false-positive elimination in bug_bounty_scanner.py
+    assert bb._is_high_signal_match("DYNAMIC_CODE_EVAL_SINK", "pub async fn exec(mut self) {", ".rs") is False
+    assert bb._is_high_signal_match("DYNAMIC_CODE_EVAL_SINK", "def eval(self, script: str):", ".py") is False
+    assert bb._is_high_signal_match("DYNAMIC_CODE_EVAL_SINK", "async def exec(self, cmd):", ".py") is False
+    assert bb._is_high_signal_match("DYNAMIC_CODE_EVAL_SINK", "eval(Evaluation): An evaluation object.", ".py") is False
+    assert bb._is_high_signal_match("DYNAMIC_CODE_EVAL_SINK", 'raise SandboxError("exec() needs cmd")', ".py") is False
+    assert bb._is_high_signal_match("WEB_FILE_TRAVERSAL_SINK", "return FileResponse(f'{STATIC_DIR}/favicon.png')", ".py") is False
+    assert bb._is_high_signal_match("DYNAMIC_CODE_EVAL_SINK", "exec(fn_str, sandbox)", ".py") is True
+    assert bb._is_high_signal_match("WEB_FILE_TRAVERSAL_SINK", "return FileResponse(os.path.join(base, user_path))", ".py") is True
+
+
 def main() -> int:
     print("🧪 [AUTONOMOUS GITHUB PR REVIEW INBOX & TRIAGE V&V SUITE]")
     check("[PR-1] HTML badge stripping & <untrusted_github_doc> prompt-injection barrier", test_html_clean_and_prompt_barrier)
@@ -420,6 +473,7 @@ def main() -> int:
     check("[PR-5] AgentLoop wakeup gates (active-turn yield, dedup, auto off, Free-Tier cap)", test_agent_loop_wakeup_safety_gates)
     check("[PR-6] bounty_ctl exact head_ref existing-PR branch update & /bounty auto toggle", test_bounty_ctl_head_ref_and_auto_toggle)
     check("[PR-7] Reputation/OpSec diff gate (sandbox tags/keys/lockfiles) & anti-scam radar", test_reputation_and_antiscam_gates)
+    check("[PR-8] Expensify sniper winnability ranking & bug-bounty scanner FP shield", test_expensify_sniper_and_scanner_precision)
     print(f"\n📊 RESULT: {passed} PASSED, {failed} FAILED")
     return 0 if failed == 0 else 1
 

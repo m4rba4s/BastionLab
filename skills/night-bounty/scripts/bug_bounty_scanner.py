@@ -52,38 +52,80 @@ SKIP_DIRS = frozenset({
     "node_modules", "vendor", "dist", "build", "migrations", "scripts",
 })
 
-HIGH_SIGNAL_SINKS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+HIGH_SIGNAL_SINKS: tuple[tuple[str, str, re.Pattern[str], tuple[str, ...]], ...] = (
     (
         "UNSAFE_DESERIALIZATION",
         "CRITICAL",
         re.compile(r"\b(?:pickle\.loads?|cpickle\.loads?|dill\.loads?|cloudpickle\.loads?)\s*\("),
+        (".py",),
+    ),
+    (
+        "ZIP_SLIP_EXTRACT_SINK",
+        "CRITICAL",
+        re.compile(r"\.(?:extractall)\s*\((?![^)]*filter\s*=)"),
+        (".py",),
+    ),
+    (
+        "SSTI_TEMPLATE_SINK",
+        "HIGH",
+        re.compile(r"\b(?:jinja2\.)?Template\s*\(\s*(?![\"'][^\"']{0,40}[\"']\s*\))"),
+        (".py",),
     ),
     (
         "UNSAFE_YAML_LOAD",
         "HIGH",
-        re.compile(r"\byaml\.load\s*\([^)]*(?!SafeLoader|safe_load)"),
+        re.compile(r"\byaml\.load\s*\((?![^)]*(?:SafeLoader|CSafeLoader|BaseLoader|_PackageYamlLoader))"),
+        (".py",),
     ),
     (
         "TORCH_UNSAFE_LOAD",
         "HIGH",
         re.compile(r"\btorch\.load\s*\((?![^)]*weights_only\s*=\s*True)"),
+        (".py",),
     ),
     (
         "SHELL_COMMAND_INJECTION_SINK",
         "HIGH",
         re.compile(r"\bsubprocess\.(?:Popen|run|call|check_output)\s*\([^)]*shell\s*=\s*True"),
+        (".py",),
     ),
     (
         "DYNAMIC_CODE_EVAL_SINK",
         "HIGH",
         re.compile(r"(?<![.\w])(?:eval|exec)\s*\(\s*(?![\"']\s*\))"),
+        (".py",),
     ),
     (
         "WEB_FILE_TRAVERSAL_SINK",
         "MEDIUM",
         re.compile(r"\b(?:FileResponse|send_file|send_from_directory)\s*\(\s*(?:f[\"']|[a-zA-Z_][a-zA-Z0-9_.]*\s*\+|os\.path\.join)"),
+        (".py",),
     ),
 )
+
+_FP_DEF_OR_DOC_RX = re.compile(
+    r"^(?:(?:async\s+)?def\s+(?:eval|exec)\b|raise\s+\w+\(|#|\*|\"\"\"|'''|Args:|Returns:)",
+    re.IGNORECASE,
+)
+_FP_STATIC_FILE_RX = re.compile(
+    r"FileResponse\s*\(\s*f[\"']\{?STATIC_DIR\}?/[A-Za-z0-9._-]+\.(?:png|jpg|ico|svg|css|js)[\"']\s*\)",
+    re.IGNORECASE,
+)
+
+
+def _is_high_signal_match(rule_id: str, stripped: str, ext: str) -> bool:
+    if rule_id == "DYNAMIC_CODE_EVAL_SINK":
+        if ext != ".py":
+            return False
+        if _FP_DEF_OR_DOC_RX.match(stripped):
+            return False
+        if "eval(" in stripped and re.search(r"\beval\s*\([A-Z][A-Za-z0-9_]*\)\s*:", stripped):
+            return False
+        if re.search(r"[\"'][^\"']*(?:eval|exec)\s*\([^\"']*[\"']", stripped):
+            return False
+    if rule_id == "WEB_FILE_TRAVERSAL_SINK" and _FP_STATIC_FILE_RX.search(stripped):
+        return False
+    return True
 
 
 def _next_target(explicit_repo: str = "") -> dict[str, str]:
@@ -148,6 +190,7 @@ def scan_target_repo(target_meta: dict[str, str], max_findings: int = 12) -> dic
                 if fname.startswith("test_") or fname.endswith("_test.py") or fname.endswith("_test.go"):
                     continue
                 fpath = Path(root) / fname
+                ext = fpath.suffix.lower()
                 try:
                     lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
                 except Exception:
@@ -157,10 +200,12 @@ def scan_target_repo(target_meta: dict[str, str], max_findings: int = 12) -> dic
                     stripped = line.strip()
                     if not stripped or stripped.startswith(("#", "//")):
                         continue
-                    for rule_id, sev, rx in HIGH_SIGNAL_SINKS:
+                    for rule_id, sev, rx, allowed_exts in HIGH_SIGNAL_SINKS:
+                        if ext not in allowed_exts:
+                            continue
                         if rule_id == "UNSAFE_YAML_LOAD" and "SafeLoader" in stripped:
                             continue
-                        if rx.search(stripped):
+                        if rx.search(stripped) and _is_high_signal_match(rule_id, stripped, ext):
                             fid = "bb_" + hashlib.sha1(f"{repo_slug}:{rel}:{lineno}:{rule_id}".encode()).hexdigest()[:8]
                             ctx_start = max(0, lineno - 3)
                             ctx_end = min(len(lines), lineno + 2)
@@ -189,22 +234,40 @@ def scan_target_repo(target_meta: dict[str, str], max_findings: int = 12) -> dic
                     ["python3", str(AST_HUNTER), "scan", str(repo_dir)],
                     capture_output=True, text=True, timeout=35,
                 )
-                for line in ast_res.stdout.splitlines():
-                    if "[AST-0DAY-" in line and not any(x in line.lower() for x in ("/test", "/example", "/bench")):
-                        fid = "bb_" + hashlib.sha1(f"{repo_slug}:{line}".encode()).hexdigest()[:8]
-                        findings.append({
-                            "id": fid,
-                            "repo": repo_slug,
-                            "program": target_meta["program"],
-                            "severity": "HIGH",
-                            "rule": "TREE_SITTER_AST_CANDIDATE",
-                            "file": line.strip()[:140],
-                            "line": 1,
-                            "code": line.strip()[:140],
-                            "snippet": line.strip(),
-                            "github_link": f"https://github.com/{repo_slug}",
-                            "found_at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
-                        })
+                ast_lines = ast_res.stdout.splitlines()
+                for idx, line in enumerate(ast_lines):
+                    if "[AST-0DAY-" not in line:
+                        continue
+                    m_hdr = re.search(r"\*\*(\[AST-0DAY-\d+\][^*]+)\*\*\s*\(`(CRITICAL|HIGH|MEDIUM)`\)", line)
+                    rule_name = m_hdr.group(1).strip() if m_hdr else "TREE_SITTER_AST_CANDIDATE"
+                    ast_sev = m_hdr.group(2) if m_hdr else "MEDIUM"
+                    # Skip noisy Rust `unsafe` inventory unless CRITICAL/HIGH memory safety sink
+                    if ast_sev == "MEDIUM" and "AST-0DAY-05" in rule_name:
+                        continue
+                    loc_line = ast_lines[idx + 1] if idx + 1 < len(ast_lines) else ""
+                    det_line = ast_lines[idx + 2] if idx + 2 < len(ast_lines) else ""
+                    m_loc = re.search(r"`([^`:]+):(\d+)`", loc_line)
+                    if not m_loc:
+                        continue
+                    rel_ast, ln_ast = m_loc.group(1), int(m_loc.group(2))
+                    low_rel = rel_ast.lower()
+                    if any(x in low_rel for x in ("test", "example", "bench", "fixture", "mock")):
+                        continue
+                    detail_txt = det_line.split("AST-анализ:", 1)[-1].strip() if "AST-анализ:" in det_line else rule_name
+                    fid = "bb_" + hashlib.sha1(f"{repo_slug}:{rel_ast}:{ln_ast}:{rule_name}".encode()).hexdigest()[:8]
+                    findings.append({
+                        "id": fid,
+                        "repo": repo_slug,
+                        "program": target_meta["program"],
+                        "severity": ast_sev,
+                        "rule": rule_name[:60],
+                        "file": rel_ast,
+                        "line": ln_ast,
+                        "code": detail_txt[:140],
+                        "snippet": f"{rule_name}\n{rel_ast}:{ln_ast}\n{detail_txt}",
+                        "github_link": f"https://github.com/{repo_slug}/blob/HEAD/{rel_ast}#L{ln_ast}",
+                        "found_at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
+                    })
             except Exception:
                 pass
     finally:

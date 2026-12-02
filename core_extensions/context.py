@@ -427,6 +427,30 @@ class ContextBuilder:
             except Exception:
                 pass
 
+        # 10. Bastion Self-Evolution 2.0: Pending Proposals & Self-Optimization Backlog
+        try:
+            prop_idx = ws / "proposals" / "index.json"
+            pending_props: list[str] = []
+            if prop_idx.is_file():
+                p_items = _json.loads(prop_idx.read_text(encoding="utf-8"))
+                if isinstance(p_items, list):
+                    for it in p_items[-10:]:
+                        if isinstance(it, dict) and it.get("status") == "pending":
+                            pending_props.append(f"`{it.get('id')}` -> `{it.get('target')}` ({str(it.get('title') or '')[:60]})")
+            opt_p = ws / "memory" / "self_optimization_backlog.json"
+            opt_cnt = 0
+            if opt_p.is_file():
+                opt_d = _json.loads(opt_p.read_text(encoding="utf-8"))
+                if isinstance(opt_d, dict):
+                    opt_cnt = int(opt_d.get("total_findings") or 0)
+            if pending_props or opt_cnt > 0:
+                evo_summary = f"Self-Optimization Backlog: `{opt_cnt}` findings (`/evolve audit`)"
+                if pending_props:
+                    evo_summary += " | Pending Evolution Proposals: " + "; ".join(pending_props[:3])
+                lines.append(f"- **Bastion Self-Evolution 2.0**: {evo_summary}")
+        except Exception:
+            pass
+
         return "\n".join(lines) if len(lines) > 1 else ""
 
     def _get_identity(self, channel: str | None = None, workspace: Path | None = None) -> str:

@@ -176,6 +176,54 @@ def auto_demote_paid_on_depletion(error_text: str | None) -> bool:
     return True
 
 
+def set_auto_tier_switch(enabled: bool) -> dict[str, Any]:
+    """Toggle automatic Paid <-> Free <-> Paid key switching."""
+    data = load_key_vault()
+    data["auto_failover_to_free"] = bool(enabled)
+    data["auto_promote_to_paid"] = bool(enabled)
+    save_key_vault(data)
+    return data
+
+
+def auto_promote_paid_if_recovered(
+    *,
+    force: bool = False,
+    min_interval_s: float = 1800.0,
+    model: str = "gemini-4-neon",
+    timeout: float = 6.0,
+) -> tuple[bool, str]:
+    """If currently on 'free' tier and a distinct 'paid' key exists, probe Paid (rate-limited) and auto-promote on HTTP 200."""
+    import time
+
+    data = load_key_vault()
+    if str(data.get("active_tier") or "free").lower() != "free":
+        return False, "already_paid"
+    if not force and not data.get("auto_promote_to_paid", True):
+        return False, "auto_promote_disabled"
+    keys = data.get("keys") if isinstance(data.get("keys"), dict) else {}
+    paid_key = str(keys.get("paid") or "").strip()
+    free_key = str(keys.get("free") or "").strip()
+    if not paid_key or paid_key == free_key:
+        return False, "no_distinct_paid_key"
+
+    now = time.time()
+    last_probe = float(data.get("last_paid_probe_ts") or 0.0)
+    if not force and (now - last_probe) < min_interval_s:
+        return False, "probe_cooldown"
+
+    status = probe_key_health(paid_key, model=model, timeout=timeout)
+    data["last_paid_probe_ts"] = round(now, 1)
+    data["last_paid_probe_status"] = status
+    if status.startswith("🟢 ONLINE"):
+        data["active_tier"] = "paid"
+        data["last_auto_promote_utc"] = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now))
+        save_key_vault(data)
+        return True, status
+
+    save_key_vault(data)
+    return False, status
+
+
 def probe_key_health(api_key: str, model: str = "gemini-4-hydrogen", timeout: float = 8.0) -> str:
     k = (api_key or "").strip()
     if not k:

@@ -739,6 +739,37 @@ async def cmd_key(ctx: CommandContext) -> OutboundMessage:
             msg = f"❌ Не удалось переключить на Paid Tier: {exc}"
         return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content=msg, metadata=metadata)
 
+    if sub in ("auto", "авто"):
+        from nanobot.providers.key_tier import auto_promote_paid_if_recovered, set_auto_tier_switch
+
+        mode = parts[1].lower() if len(parts) >= 2 else "probe"
+        if mode in ("on", "1", "true", "вкл"):
+            set_auto_tier_switch(True)
+            msg = (
+                "🤖 **[AUTO KEY SWITCH (`Paid <-> Free <-> Paid`): 🟢 ВКЛЮЧЁН]**\n"
+                "• При истощении Paid (`HTTP 402`) -> мгновенный откат на `Free Tier`.\n"
+                "• При появлении кредитов на Paid (`HTTP 200` на `neon`) -> автоматический возврат на `Paid Tier` (проверка каждые 4ч за `0` токенов + при `429` на Free)."
+            )
+            return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content=msg, metadata=metadata)
+        if mode in ("off", "0", "false", "выкл"):
+            set_auto_tier_switch(False)
+            msg = "🔒 **[AUTO KEY SWITCH (`Paid <-> Free <-> Paid`): 🔴 ВЫКЛЮЧЁН]** — переключение только вручную через `/key free` или `/key paid`."
+            return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content=msg, metadata=metadata)
+        promoted, p_status = await asyncio.to_thread(auto_promote_paid_if_recovered, force=True)
+        if promoted:
+            msg = (
+                "💳 **[AUTO KEY SWITCH | FREE -> PAID АКТИВИРОВАН!]**\n"
+                f"• Платный ключ ответил: {p_status}\n"
+                "• `gemini-4-neon` и `gemini-4-carbon` снова разблокированы!"
+            )
+        else:
+            msg = (
+                "🔎 **[AUTO KEY SWITCH | ПРОВЕРКА PAID]**\n"
+                f"• Результат пробы `Paid`: {p_status}\n"
+                "• 💡 Лайфхак AI Studio: ежемесячные кредиты Google AI Pro активируются, как только на prepay-балансе в `ai.studio/projects` есть хотя бы `$5` — затем сначала тратятся бесплатные месячные кредиты!"
+            )
+        return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content=msg, metadata=metadata)
+
     if sub == "set" and len(parts) >= 3:
         tier_arg, new_k = parts[1].lower(), parts[2]
         try:
@@ -762,21 +793,23 @@ async def cmd_key(ctx: CommandContext) -> OutboundMessage:
         asyncio.to_thread(probe_key_health, paid_k, "gemini-4-neon"),
     )
     active_label = "💳 PAID TIER" if cur_tier == "paid" else "🆓 FREE TIER"
+    auto_on = bool(kv.get("auto_failover_to_free", True) and kv.get("auto_promote_to_paid", True))
     demote_note = kv.get("last_auto_demote_reason")
     lines = [
         "🔑 **[GEMINI DUAL-KEY BILLING SWITCHER | ZERO-TOKEN]**",
         f"• **Сейчас активен**: **{active_label}**",
         f"• **1. Free Tier (`{mask_key(free_k)}`)**: {free_state}",
         f"• **2. Paid Tier (`{mask_key(paid_k)}`)**: {paid_state}",
-        "• **Auto-Shield (`Paid -> Free` при 0€)**: `🟢 ВКЛЮЧЁН`",
+        f"• **Auto-Switch (`Paid <-> Free <-> Paid`)**: `{'🟢 ВКЛЮЧЁН' if auto_on else '🔴 ВЫКЛЮЧЁН'}`",
     ]
     if demote_note:
         lines.append(f"• ℹ️ *Последний авто-откат*: `{demote_note}`")
     lines.extend([
         "",
         "⚡ **Быстрое переключение на лету (без рестарта):**",
-        "• `/key free` (или `/model free`) — строго бесплатный режим (`0.00€`)",
-        "• `/key paid` (или `/model paid`) — платный ключ (`Hydrogen` + `Neon` + `Carbon`)",
+        "• `/key free` — строго бесплатный режим (`0.00€`)",
+        "• `/key paid` — платный ключ (`Hydrogen` + `Neon` + `Carbon`)",
+        "• `/key auto [on|off|probe]` — авто-переключение `Paid <-> Free <-> Paid` + проба Paid",
         "• `/key set paid <ключ>` / `/key set free <ключ>` — заменить ключ с телефона",
     ])
     return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content="\n".join(lines), metadata=metadata)
@@ -2671,7 +2704,7 @@ async def cmd_evolve(ctx: CommandContext) -> OutboundMessage:
     else:
         parts = raw.split(maxsplit=1)
         act = parts[0].lower()
-        if act in ("list", "diff", "approve", "reject", "rollback"):
+        if act in ("audit", "list", "diff", "approve", "reject", "rollback"):
             cmd_args = ["python3", str(mgr), act]
             if len(parts) > 1 and parts[1].strip():
                 cmd_args.append(parts[1].strip())
@@ -2710,17 +2743,21 @@ _REPLY_BOUNTY_ID_RX = _re_approval.compile(
     r"(?:/bounty\s+approve\s+|BOUNTY\s+PATCH\s+READY\s*\|\s*)(cb_[A-Za-z0-9._-]{1,96})\b",
     _re_approval.IGNORECASE,
 )
+_REPLY_EVOLVE_ID_RX = _re_approval.compile(
+    r"(?:/evolve\s+approve\s+|ПРЕДЛОЖЕНИЕ\s*`?)(prop_[A-Za-z0-9_-]{4,64})\b",
+    _re_approval.IGNORECASE,
+)
 _REPLY_SHORT_OK_RX = _re_approval.compile(
     r"^(?:"
     r"подтверждаю|подтвердить|да|ок|ok|окей|го|отправляй|отправь|давай|сдавай|сдай|"
-    r"yes|approve|approved|confirm|send|submit|\+|👍|✅|/approve|/ok|/browse\s+approve|/bounty\s+approve"
+    r"yes|approve|approved|confirm|send|submit|\+|👍|✅|/approve|/ok|/browse\s+approve|/bounty\s+approve|/evolve\s+approve"
     r")[!.\s]*$",
     _re_approval.IGNORECASE,
 )
 _STANDALONE_APPROVE_RX = _re_approval.compile(
     r"^(?:подтверждаю|подтвердить|отправляй|отправь|сдавай|сдай|approve|confirm)"
-    r"(?:\s+(?P<target>отправку|заявку|анкету|вакансию|патч|pr|баунти|всё|все|all|last|"
-    r"app_[A-Za-z0-9_-]{4,64}|cb_[A-Za-z0-9._-]{1,96}))?"
+    r"(?:\s+(?P<target>отправку|заявку|анкету|вакансию|патч|pr|баунти|апгрейд|эволюцию|всё|все|all|last|"
+    r"app_[A-Za-z0-9_-]{4,64}|cb_[A-Za-z0-9._-]{1,96}|prop_[A-Za-z0-9_-]{4,64}))?"
     r"[!.\s]*$",
     _re_approval.IGNORECASE,
 )
@@ -2736,7 +2773,7 @@ def _find_pending_approval_candidates(
     workspace: _Path_approval,
     now_ts: float | None = None,
 ) -> list[tuple[float, str, str]]:
-    """Return pending (timestamp, kind['browse'|'bounty'], item_id) sorted oldest->newest."""
+    """Return pending (timestamp, kind['browse'|'bounty'|'evolve'], item_id) sorted oldest->newest."""
     now = float(now_ts if now_ts is not None else time.time())
     items: list[tuple[float, str, str]] = []
 
@@ -2771,6 +2808,20 @@ def _find_pending_approval_candidates(
                         if (now - ts) <= _APPROVAL_MAX_AGE_S:
                             items.append((ts, "bounty", bid))
 
+    evolve_idx = workspace / "proposals" / "index.json"
+    if evolve_idx.is_file():
+        with suppress(Exception):
+            e_list = _json_approval.loads(evolve_idx.read_text(encoding="utf-8"))
+            if isinstance(e_list, list):
+                fallback_ts = float(evolve_idx.stat().st_mtime)
+                for rec in e_list:
+                    if isinstance(rec, dict) and str(rec.get("status") or "") == "pending":
+                        pid = str(rec.get("id") or "")
+                        if pid.startswith("prop_"):
+                            ts = float(rec.get("created_ts") or fallback_ts)
+                            if (now - ts) <= _APPROVAL_MAX_AGE_S:
+                                items.append((ts, "evolve", pid))
+
     items.sort(key=lambda row: row[0])
     return items
 
@@ -2785,12 +2836,12 @@ def resolve_natural_approval(
     last_assistant_text: str = "",
     now_ts: float | None = None,
 ) -> tuple[str, str] | None:
-    """Resolve swipe-reply or natural-language approval ('подтверждаю') to ('browse'|'bounty', target).
+    """Resolve swipe-reply or natural-language approval ('подтверждаю') to ('browse'|'bounty'|'evolve', target).
 
     Strict anti-hijack guarantees:
-      1. Swipe-reply on an ATS/Bounty card with short affirmative ('подтверждаю', 'да', 'ок', '👍', etc.)
+      1. Swipe-reply on an ATS/Bounty/Evolve card with short affirmative ('подтверждаю', 'да', 'ок', '👍', etc.)
          ALWAYS resolves that exact card ID.
-      2. Explicit noun/ID ('подтверждаю анкету', 'подтверждаю патч', 'подтверждаю app_...', 'отправляй всё')
+      2. Explicit noun/ID ('подтверждаю анкету', 'подтверждаю патч', 'подтверждаю prop_...', 'отправляй всё')
          ALWAYS resolves that target category/ID.
       3. Bare 'подтверждаю' / 'отправляй' / 'сдавай' resolves ONLY when a pending item exists AND either:
          - the pending item was staged AFTER the user's last regular non-command chat message, OR
@@ -2813,7 +2864,7 @@ def resolve_natural_approval(
 
     reply_ctx = (reply_to_text or inferred_reply or "").strip()
 
-    # Case 1: Swipe-reply directly on a staged ATS or Bounty card
+    # Case 1: Swipe-reply directly on a staged ATS, Bounty, or Self-Evolution card
     if reply_ctx and _REPLY_SHORT_OK_RX.fullmatch(user_text):
         m_ats = _REPLY_ATS_ID_RX.search(reply_ctx)
         if m_ats:
@@ -2821,6 +2872,9 @@ def resolve_natural_approval(
         m_bty = _REPLY_BOUNTY_ID_RX.search(reply_ctx)
         if m_bty:
             return ("bounty", m_bty.group(1))
+        m_evo = _REPLY_EVOLVE_ID_RX.search(reply_ctx)
+        if m_evo:
+            return ("evolve", m_evo.group(1))
 
     # Case 2 & 3: Standalone explicit or bare confirmation
     m = _STANDALONE_APPROVE_RX.fullmatch(user_text)
@@ -2834,6 +2888,8 @@ def resolve_natural_approval(
         return ("browse", tgt)
     if tgt_low.startswith("cb_"):
         return ("bounty", tgt)
+    if tgt_low.startswith("prop_"):
+        return ("evolve", tgt)
 
     candidates = _find_pending_approval_candidates(workspace, now_ts=now)
     if not candidates:
@@ -2841,17 +2897,22 @@ def resolve_natural_approval(
 
     ats_cands = [c for c in candidates if c[1] == "browse"]
     bty_cands = [c for c in candidates if c[1] == "bounty"]
+    evo_cands = [c for c in candidates if c[1] == "evolve"]
 
     if tgt_low in ("всё", "все", "all"):
         if ats_cands:
             return ("browse", "all")
         if bty_cands:
             return ("bounty", bty_cands[-1][2])
+        if evo_cands:
+            return ("evolve", evo_cands[-1][2])
         return None
     if tgt_low in ("заявку", "анкету", "вакансию"):
         return ("browse", ats_cands[-1][2]) if ats_cands else None
     if tgt_low in ("патч", "pr", "баунти"):
         return ("bounty", bty_cands[-1][2]) if bty_cands else None
+    if tgt_low in ("апгрейд", "эволюцию"):
+        return ("evolve", evo_cands[-1][2]) if evo_cands else None
 
     # Bare "подтверждаю" / "отправляй" / "подтверждаю отправку" / "подтверждаю last" -> anti-hijack guard
     newest_ts, newest_kind, newest_id = candidates[-1]
@@ -2862,6 +2923,7 @@ def resolve_natural_approval(
         or ("PATCH PACKAGED" in asst)
         or ("STAGE READY" in asst)
         or ("BOUNTY PATCH READY" in asst)
+        or ("SELF-EVOLUTION" in asst)
     )
     allow_bare = (
         last_chat_user_ts <= 0.0
@@ -2875,13 +2937,16 @@ def resolve_natural_approval(
 
 
 async def execute_approval_target(workspace: _Path_approval, kind: str, target: str) -> str:
-    """Execute zero-token ATS or Bounty approval script and return formatted output."""
+    """Execute zero-token ATS, Bounty, or Self-Evolution approval script and return formatted output."""
     if kind == "browse":
         script = workspace / "skills" / "stealth-browser" / "scripts" / "browser_ctl.py"
         timeout_s = 240 if target == "all" else 150
     elif kind == "bounty":
         script = workspace / "skills" / "night-bounty" / "scripts" / "bounty_ctl.py"
         timeout_s = 180
+    elif kind == "evolve":
+        script = workspace / "skills" / "self-modify" / "scripts" / "evolve_manager.py"
+        timeout_s = 60
     else:
         return f"⚠️ Неизвестный тип подтверждения: `{kind}`"
 
@@ -2914,17 +2979,20 @@ async def cmd_approve(ctx: CommandContext) -> OutboundMessage:
         if reply_ctx:
             m_ats = _REPLY_ATS_ID_RX.search(reply_ctx)
             m_bty = _REPLY_BOUNTY_ID_RX.search(reply_ctx)
+            m_evo = _REPLY_EVOLVE_ID_RX.search(reply_ctx)
             if m_ats:
                 kind, target = "browse", m_ats.group(1)
             elif m_bty:
                 kind, target = "bounty", m_bty.group(1)
+            elif m_evo:
+                kind, target = "evolve", m_evo.group(1)
         if kind is None:
             cands = _find_pending_approval_candidates(workspace)
             if not cands:
                 return OutboundMessage(
                     channel=ctx.msg.channel,
                     chat_id=ctx.msg.chat_id,
-                    content="📭 Нет ожидающих подтверждения анкет или bounty-патчей.",
+                    content="📭 Нет ожидающих подтверждения анкет, bounty-патчей или апгрейдов эволюции.",
                     metadata={**meta, "render_as": "text"},
                 )
             _, kind, target = cands[-1]
@@ -2934,16 +3002,19 @@ async def cmd_approve(ctx: CommandContext) -> OutboundMessage:
         kind, target = "browse", raw
     elif raw.lower().startswith("cb_"):
         kind, target = "bounty", raw
+    elif raw.lower().startswith("prop_"):
+        kind, target = "evolve", raw
     else:
         return OutboundMessage(
             channel=ctx.msg.channel,
             chat_id=ctx.msg.chat_id,
             content=(
                 "⚡ **Usage (`/approve` | 0 токенов):**\n"
-                "• `/approve` или просто слово **«подтверждаю»** — сдать самую свежую ожидающую анкету/патч\n"
-                "• Свайп-ответ **«подтверждаю» / «да» / «👍»** на карточку — сдать именно эту карточку\n"
+                "• `/approve` или просто слово **«подтверждаю»** — применить самую свежую ожидающую анкету/патч/апгрейд\n"
+                "• Свайп-ответ **«подтверждаю» / «да» / «👍»** на карточку — применить именно эту карточку\n"
                 "• `/approve app_XXXX` — сдать конкретную ATS-анкету (с авто-восстановлением сессии при 410)\n"
                 "• `/approve cb_XXXX` — форкнуть, запушить ветку и открыть PR на GitHub\n"
+                "• `/approve prop_XXXX` — применить self-evolution апгрейд (с авто-бэкапом и `AUTO-ROLLBACK`)\n"
                 "• `/approve all` — сдать все ожидающие ATS-анкеты по очереди"
             ),
             metadata={**meta, "render_as": "text"},

@@ -2112,13 +2112,28 @@ class OpenAICompatProvider(LLMProvider):
             retry_after = LLMProvider._extract_retry_after(msg)
         meta = OpenAICompatProvider._extract_error_metadata(e)
         if spec and spec.name == "gemini":
-            from nanobot.providers.key_tier import auto_demote_paid_on_depletion
+            from nanobot.providers.key_tier import (
+                auto_demote_paid_on_depletion,
+                auto_promote_paid_if_recovered,
+                get_active_tier,
+            )
             if auto_demote_paid_on_depletion(msg):
                 logger.warning(
                     "Paid Gemini key depleted (402/403); auto-switched active tier to Free Tier and retrying"
                 )
                 meta["error_kind"] = "connection"
                 meta["error_should_retry"] = True
+            elif (
+                get_active_tier() == "free"
+                and (meta.get("error_status_code") == 429 or "429" in msg or "quota" in msg.lower())
+            ):
+                promoted, _p_status = auto_promote_paid_if_recovered(min_interval_s=1800.0)
+                if promoted:
+                    logger.warning(
+                        "Paid Gemini key recovered (HTTP 200); auto-switched active tier Free -> Paid and retrying"
+                    )
+                    meta["error_kind"] = "connection"
+                    meta["error_should_retry"] = True
         try:
             from nanobot.providers.key_tier import redact_api_secrets
             msg = redact_api_secrets(msg)

@@ -201,6 +201,81 @@ def test_outbound_tg_mirror_and_url_routing() -> None:
     assert "outbound_tg_mirror.jsonl" in ctx_src and "untrusted_external_signal" in ctx_src
 
 
+def test_self_evolution_fortress_and_auto_key_switch() -> None:
+    import os as _os
+    import tempfile as _tf
+    ev = _load("ci_evolve", "skills/self-modify/scripts/evolve_manager.py")
+    so = _load("ci_self_opt", "skills/self-modify/scripts/self_optimizer.py")
+    kt = _load("ci_kt_auto", "core_extensions/key_tier.py")
+
+    # 1. Immutable Security Kernel Lock must block self-modification of security boundaries
+    for forbidden in (
+        "skills/self-modify/scripts/evolve_manager.py",
+        "skills/self-modify/scripts/self_optimizer.py",
+        "core/providers/key_tier.py",
+        "core/security/guard.py",
+        "core/channels/telegram_runtime.py",
+        ".secrets.env",
+        "../outside.py",
+    ):
+        blocked = False
+        try:
+            ev.resolve_target_path(forbidden)
+        except PermissionError:
+            blocked = True
+        assert blocked, f"Expected Security Kernel Lock to block {forbidden}"
+
+    # 2. OpSec, Sandbox Artifact, and Truncation Guards
+    with _tf.TemporaryDirectory() as td:
+        td_p = Path(td)
+        old_f = td_p / "big.py"
+        old_f.write_text("# line\n" * 100, encoding="utf-8")
+        trunc_f = td_p / "trunc.py"
+        trunc_f.write_text("x = 1\n", encoding="utf-8")
+        ok_t, msg_t = ev.verify_staged_file(trunc_f, "skills/x/big.py", existing_target=old_f)
+        assert not ok_t and "TRUNCATION GUARD" in msg_t
+
+        sec_f = td_p / "sec.py"
+        sec_f.write_text("TOK = '" + "ghp_" + "REALFAKELEAK" + "12345678'\n", encoding="utf-8")
+        ok_s, msg_s = ev.verify_staged_file(sec_f, "skills/x/sec.py")
+        assert not ok_s and "OPSEC GATE" in msg_s
+
+        # 3. AST Self-Optimizer detects missing timeout= and bare except:
+        buggy = td_p / "buggy.py"
+        buggy.write_text(
+            "import subprocess\n"
+            "def f():\n"
+            "    try:\n        subprocess.run(['echo', 'hi'])\n    except:\n        pass\n"
+            "    try:\n        return 1\n    except:\n        return 0\n",
+            encoding="utf-8",
+        )
+        hits = so._scan_skill_ast(buggy, "skills/test/scripts/buggy.py")
+        issues_txt = " ".join(h["issue"] for h in hits)
+        assert "timeout=" in issues_txt and "bare `except:`" in issues_txt
+
+        # 4. Bi-directional key_tier auto-switch vault test
+        vpath = td_p / ".gemini_keys.json"
+        vpath.write_text(
+            '{"active_tier":"free","auto_failover_to_free":true,"auto_promote_to_paid":true,"keys":{"free":"k1","paid":""}}',
+            encoding="utf-8",
+        )
+        old_env = _os.environ.get("NANOBOT_GEMINI_KEYS_FILE")
+        _os.environ["NANOBOT_GEMINI_KEYS_FILE"] = str(vpath)
+        try:
+            kt._CACHE_MTIME = -1.0
+            promoted, status = kt.auto_promote_paid_if_recovered(force=True)
+            assert not promoted and status == "no_distinct_paid_key"
+            kt.set_auto_tier_switch(False)
+            assert kt.load_key_vault()["auto_promote_to_paid"] is False
+            kt.set_auto_tier_switch(True)
+            assert kt.load_key_vault()["auto_promote_to_paid"] is True
+        finally:
+            if old_env is None:
+                _os.environ.pop("NANOBOT_GEMINI_KEYS_FILE", None)
+            else:
+                _os.environ["NANOBOT_GEMINI_KEYS_FILE"] = old_env
+
+
 def main() -> int:
     print("🧪 [BASTIONLAB STANDALONE ZERO-CONTAINER CI SUITE]")
     check("[CI-1] Fail-closed OpSec release audit (0 leaked credentials)", test_opsec_release_audit)
@@ -212,6 +287,7 @@ def main() -> int:
     check("[CI-7] Key-tier exception secret redaction", test_key_tier_secret_redaction)
     check("[CI-8] Zero-token Executive Pulse briefing renderer", test_executive_pulse_formatting)
     check("[CI-9] Outbound Telegram alert mirror & smart Expensify URL routing", test_outbound_tg_mirror_and_url_routing)
+    check("[CI-10] Self-Evolution 2.0 Security Kernel Lock, AST Optimizer & Auto Key-Switch", test_self_evolution_fortress_and_auto_key_switch)
     print(f"\n📊 CI RESULT: {passed} PASSED, {failed} FAILED")
     return 0 if failed == 0 else 1
 

@@ -705,6 +705,10 @@ def main() -> int:
         return subprocess.run(["python3", str(SCRIPT_DIR / "code_bounty_radar.py"), "stage", rest[0]]).returncode
 
     if sub in ("brief", "docs", "rules") and rest:
+        raw_target = rest[0].strip()
+        m_exp = re.search(r"expensify/app(?:/issues/|#)(\d{4,7})", raw_target, re.IGNORECASE)
+        if m_exp:
+            return subprocess.run(["python3", str(SCRIPT_DIR / "expensify_sniper.py"), "brief", m_exp.group(1)]).returncode
         return subprocess.run(["python3", str(SCRIPT_DIR / "repo_brief.py"), *rest]).returncode
 
     if sub in ("watch", "monitor", "prs"):
@@ -717,7 +721,10 @@ def main() -> int:
         return cmd_auto(rest[0] if rest else "status")
 
     if sub == "pr" and rest:
-        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "pr", rest[0]]).returncode
+        raw_pr = rest[0].strip()
+        m_pr_url = re.search(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)", raw_pr, re.IGNORECASE)
+        norm_pr = f"{m_pr_url.group(1)}#{m_pr_url.group(2)}" if m_pr_url else raw_pr
+        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "pr", norm_pr]).returncode
 
     if sub == "package" and rest:
         summary = " ".join(rest[1:]) if len(rest) > 1 else ""

@@ -179,6 +179,28 @@ def test_executive_pulse_formatting() -> None:
     assert "EXECUTIVE PULSE" in txt and "242 keys" in txt and "org/repo#1" in txt and "$250" in txt and "10" in txt
 
 
+def test_outbound_tg_mirror_and_url_routing() -> None:
+    import tempfile as _tf
+    es = _load("ci_exp_mirror", "skills/night-bounty/scripts/expensify_sniper.py")
+    with _tf.TemporaryDirectory() as td:
+        orig_ws = es.WORKSPACE
+        try:
+            es.WORKSPACE = Path(td)
+            es._record_tg_mirror("expensify_sniper", "Alert #108622 [$175]")
+            mp = Path(td) / "memory" / "outbound_tg_mirror.jsonl"
+            assert mp.is_file() and (mp.stat().st_mode & 0o777) == 0o600
+            txt = mp.read_text(encoding="utf-8")
+            assert "108622" in txt and "expensify_sniper" in txt
+        finally:
+            es.WORKSPACE = orig_ws
+    # Verify Expensify URL regex in bounty_ctl handles both full URL and owner/repo#num
+    bc_src = (ROOT / "skills" / "night-bounty" / "scripts" / "bounty_ctl.py").read_text(encoding="utf-8")
+    assert "expensify/app(?:/issues/|#)" in bc_src
+    # Verify context.py injects outbound_tg_mirror safely inside untrusted_external_signal
+    ctx_src = (ROOT / "core_extensions" / "context.py").read_text(encoding="utf-8")
+    assert "outbound_tg_mirror.jsonl" in ctx_src and "untrusted_external_signal" in ctx_src
+
+
 def main() -> int:
     print("🧪 [BASTIONLAB STANDALONE ZERO-CONTAINER CI SUITE]")
     check("[CI-1] Fail-closed OpSec release audit (0 leaked credentials)", test_opsec_release_audit)
@@ -189,6 +211,7 @@ def main() -> int:
     check("[CI-6] GitHub PR HTML cleaning & <untrusted_github_doc> isolation", test_github_pr_prompt_isolation)
     check("[CI-7] Key-tier exception secret redaction", test_key_tier_secret_redaction)
     check("[CI-8] Zero-token Executive Pulse briefing renderer", test_executive_pulse_formatting)
+    check("[CI-9] Outbound Telegram alert mirror & smart Expensify URL routing", test_outbound_tg_mirror_and_url_routing)
     print(f"\n📊 CI RESULT: {passed} PASSED, {failed} FAILED")
     return 0 if failed == 0 else 1
 

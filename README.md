@@ -6,7 +6,7 @@
 [![Architecture](https://img.shields.io/badge/Architecture-4--Container%20Isolated%20Stack-0f172a?style=flat-square)](#architecture)
 [![Sandbox](https://img.shields.io/badge/Sandbox-nftables%20%2B%20RO%20RootFS%20%2B%20SELinux%20:Z-16a34a?style=flat-square)](#security--trust-boundaries)
 [![Cognitive Bus](https://img.shields.io/badge/Cognitive%20Bus-Redis%20Lua%20%2B%20NetworkX%20ABC-2563eb?style=flat-square)](#1-cognitive--affective-engine-synapse-redis--affect-pid)
-[![Self-Tests](https://img.shields.io/badge/Self--Tests-90%2F90%20PASS-059669?style=flat-square)](#measured-verification--stress-benchmarks)
+[![Self-Tests](https://img.shields.io/badge/Self--Tests-91%2F91%20PASS-059669?style=flat-square)](#measured-verification--stress-benchmarks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-eab308?style=flat-square)](LICENSE)
 
 > **BastionLab** is an experimental, self-hosted multi-container laboratory for **autonomous security research, systems engineering (Rust, C/C++, Go, eBPF, RE/Z3), bug-bounty workflows, and cross-domain R&D synthesis** — combining container isolation, kernel-level egress filtering, adversarial Sidecar-to-Core RPC trust boundaries, single-owner Telegram ingress/egress lockdown, autonomous GitHub PR review triage, zero-token cron execution, anti-amnesia deterministic operational state injection, an experimental Redis-backed affective controller, and automated GitHub Actions OpSec CI.
@@ -73,11 +73,11 @@ See [`SECURITY.md`](SECURITY.md) for the full containment architecture, **Sideca
 
 ## Measured Verification & Stress Benchmarks
 
-Self-tested across **10 automated zero-token V&V and CI suites (`90/90` assertions)** in [`tests/`](tests/):
+Self-tested across **10 automated zero-token V&V and CI suites (`91/91` assertions)** in [`tests/`](tests/):
 
 | Contour | Verification Test | Measured Result | Status |
 | :--- | :--- | :--- | :---: |
-| **`GITHUB-CI`** | Standalone zero-container CI suite (`tests/ci_smoke_suite.py` + `scripts/audit_release.py` + `compileall` via `.github/workflows/ci.yml`) | **8/8** security, OpSec, diff-gate, sniper, redaction & pulse checks in **`< 0.5 s`** | PASS |
+| **`GITHUB-CI`** | Standalone zero-container CI suite (`tests/ci_smoke_suite.py` + `scripts/audit_release.py` + `compileall` via `.github/workflows/ci.yml`) | **9/9** security, OpSec, diff-gate, sniper, redaction, pulse & alert-mirror checks in **`< 0.5 s`** | PASS |
 | **`PR-AUTONOMY`** | Autonomous GitHub PR Review Inbox, `<untrusted_github_doc>` isolation, wakeup quota gates, Reputation/OpSec diff gate, Expensify sniper & scanner FP shield (`tests/pr_review_autonomy_vv_suite.py`) | **8/8** assertions passed (`0` leaked sandbox tags, `0` Rust `fn exec` FPs) | PASS |
 | **`QUOTA-HEAL`** | Free-Tier `limit: 0` `0 ms` bypass, fail-closed zero-token cron fast-path confinement, key-tier redaction (`tests/test_quota_self_healing.py`) | **8/8** assertions passed | PASS |
 | **`ATS-REHYDRATE`** | ATS auto-rehydrate on `410/404`, 7-day TTL, duplicate `(company, role)` shield, zero-token approve (`tests/ats_rehydrate_and_approve_vv_suite.py`) | **7/7** assertions passed | PASS |

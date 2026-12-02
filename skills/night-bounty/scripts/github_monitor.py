@@ -123,6 +123,30 @@ def _gh_get(url: str, token: str, timeout: int = 15) -> Any:
         return json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", "ignore"))
 
 
+def _record_tg_mirror(source: str, text: str) -> None:
+    try:
+        mpath = WORKSPACE / "memory" / "outbound_tg_mirror.jsonl"
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        existing = mpath.read_text(encoding="utf-8", errors="ignore").splitlines() if mpath.is_file() else []
+        rec = json.dumps(
+            {
+                "ts": time.time(),
+                "ts_utc": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
+                "source": source,
+                "text": (text or "")[:1200],
+            },
+            ensure_ascii=False,
+        )
+        rows = existing[-11:] + [rec]
+        fd, tmp = tempfile.mkstemp(dir=str(mpath.parent), prefix=".tgm_", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(rows) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, mpath)
+    except Exception:
+        pass
+
+
 def _send_tg_text(text: str) -> bool:
     tg_tok = _read_env_key("TELEGRAM_BOT_TOKEN")
     chat_id = _resolve_tg_chat_id()
@@ -136,7 +160,10 @@ def _send_tg_text(text: str) -> bool:
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.status == 200
+            if resp.status == 200:
+                _record_tg_mirror("github_monitor", text)
+                return True
+            return False
     except Exception:
         return False
 

@@ -276,6 +276,62 @@ def test_self_evolution_fortress_and_auto_key_switch() -> None:
                 _os.environ["NANOBOT_GEMINI_KEYS_FILE"] = old_env
 
 
+def test_purple_apt_triad() -> None:
+    import tempfile as _tf
+    sys.path.insert(0, str(ROOT / "skills" / "purple-apt" / "scripts"))
+    sys.path.insert(0, str(ROOT / "skills" / "host-ops" / "scripts"))
+    aud = _load("ci_purple_auditor", "skills/purple-apt/scripts/web3_systems_auditor.py")
+    dfg = _load("ci_purple_forge", "skills/purple-apt/scripts/detection_forge.py")
+    pop = _load("ci_purple_ops", "skills/purple-apt/scripts/purple_ops.py")
+
+    # 1. Fail-closed SSRF / protocol guard on repository acquisition
+    for bad in ("file:///etc/passwd", "http://169.254.169.254/x", "ext::sh -c id", "https://github.com/../etc"):
+        blocked = False
+        try:
+            pop._acquire_target(bad)
+        except ValueError:
+            blocked = True
+        assert blocked, f"Expected _acquire_target to block {bad}"
+
+    # 2. Multi-language SAST + nonReentrant & SafeLoader false-positive shields + Detection Forge (0700)
+    with _tf.TemporaryDirectory() as td:
+        td_p = Path(td)
+        (td_p / "Vault.sol").write_text(
+            "contract V {\n"
+            "  function bad(uint a) external { msg.sender.call{value: a}(\"\"); }\n"
+            "  function ok(uint a) external nonReentrant { msg.sender.call{value: a}(\"\"); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (td_p / "Vault.t.sol").write_text(
+            "contract T { function t() external { msg.sender.call{value: 1}(\"\"); } }\n",
+            encoding="utf-8",
+        )
+        (td_p / "app.py").write_text(
+            "import pickle, yaml\n"
+            "def f(x):\n"
+            "  pickle.loads(x)\n"
+            "  yaml.load(x, Loader=yaml.SafeLoader)\n",
+            encoding="utf-8",
+        )
+        rep = aud.scan_target(td_p)
+        rules = [f["rule_id"] for f in rep["findings"]]
+        assert rep["files_scanned"] == 2
+        assert rules.count("SOL_REENTRANCY_CALL_VALUE") == 1
+        assert rules.count("APP_UNSAFE_DESERIALIZE") == 1
+
+        orig_packs = dfg.PACKS_ROOT
+        try:
+            dfg.PACKS_ROOT = td_p / "packs"
+            pk = dfg.forge_detection_pack("CVE-2026-0001 memfd", persist=True)
+            assert pk["mitre_id"] == "T1620"
+            pdir = Path(pk["pack_dir"])
+            assert pdir.is_dir() and (pdir.stat().st_mode & 0o777) == 0o700
+            assert (pdir / "sigma_rule.yml").is_file() and (pdir / "ebpf_sensor.bt").is_file()
+        finally:
+            dfg.PACKS_ROOT = orig_packs
+
+
 def main() -> int:
     print("🧪 [BASTIONLAB STANDALONE ZERO-CONTAINER CI SUITE]")
     check("[CI-1] Fail-closed OpSec release audit (0 leaked credentials)", test_opsec_release_audit)
@@ -288,6 +344,7 @@ def main() -> int:
     check("[CI-8] Zero-token Executive Pulse briefing renderer", test_executive_pulse_formatting)
     check("[CI-9] Outbound Telegram alert mirror & smart Expensify URL routing", test_outbound_tg_mirror_and_url_routing)
     check("[CI-10] Self-Evolution 2.0 Security Kernel Lock, AST Optimizer & Auto Key-Switch", test_self_evolution_fortress_and_auto_key_switch)
+    check("[CI-11] Purple-APT Triad SAST FP shields, SSRF clone guard & Sigma/YARA/Suricata/eBPF forge", test_purple_apt_triad)
     print(f"\n📊 CI RESULT: {passed} PASSED, {failed} FAILED")
     return 0 if failed == 0 else 1
 

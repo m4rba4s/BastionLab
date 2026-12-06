@@ -316,6 +316,14 @@ BUILTIN_COMMAND_SPECS: tuple[BuiltinCommandSpec, ...] = (
         accepts_args=True,
     ),
     BuiltinCommandSpec(
+        "/purple",
+        "Purple-APT Triad: Web3/Systems Audit, CISA KEV & Sigma/YARA/eBPF Forge (Zero-Token)",
+        "Run authorized Web3/Systems SAST, Sherlock/Code4rena USDC contest radar, CISA KEV intel & Sigma/YARA/Suricata/eBPF rule forge (`/purple [status|contests|kev|audit <repo>|detect <cve>|chain <repo>]`).",
+        "shield",
+        "[status|contests|kev|audit|detect|chain]",
+        accepts_args=True,
+    ),
+    BuiltinCommandSpec(
         "/worker",
         "Fedora 44 Bounty-Builder Sandbox Bridge (Zero-Token)",
         "Control isolated Fedora 44 compiler/test container (`bounty-builder-sandbox`: Rust/Cargo, Clang/GCC, Go, Node, Python) via `/worker [status|list|clone <url>|exec <ws> <cmd>|diff <ws>|clean <ws>]`.",
@@ -3242,6 +3250,41 @@ def register_builtin_commands(router: CommandRouter) -> None:
         out = f"📌 Закреплено навсегда для ВСЕХ моделей: `{msg}`" if ok else f"⚠️ {msg}"
         return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content=out)
 
+    async def cmd_purple(ctx: CommandContext) -> OutboundMessage:
+        """Zero-token Purple-APT Triad (Red/Audit SAST + Contest/KEV Intel + Sigma/YARA/Suricata/eBPF Forge)."""
+        import shlex
+        workspace = ctx.loop.workspace
+        ops_script = workspace / "skills" / "purple-apt" / "scripts" / "purple_ops.py"
+        raw = ctx.args.strip()
+        try:
+            argv = shlex.split(raw) if raw else ["status"]
+            proc = await asyncio.create_subprocess_exec(
+                "python3",
+                str(ops_script),
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=150)
+            content = out.decode("utf-8", errors="replace").strip() or "✅ Выполнено."
+        except Exception as e:
+            content = f"⚠️ Ошибка Purple-APT Triad (/purple): {e}"
+        return OutboundMessage(
+            channel=ctx.msg.channel,
+            chat_id=ctx.msg.chat_id,
+            content=content[:3900],
+        )
+
+    async def cmd_contests(ctx: CommandContext) -> OutboundMessage:
+        """Shortcut alias for `/purple contests`."""
+        ctx.args = ("contests " + ctx.args.strip()).strip()
+        return await cmd_purple(ctx)
+
+    async def cmd_kev(ctx: CommandContext) -> OutboundMessage:
+        """Shortcut alias for `/purple kev`."""
+        ctx.args = ("kev " + ctx.args.strip()).strip()
+        return await cmd_purple(ctx)
+
     router.exact("/key", cmd_key)
     router.prefix("/key ", cmd_key)
     router.exact("/approve", cmd_approve)
@@ -3264,6 +3307,12 @@ def register_builtin_commands(router: CommandRouter) -> None:
     router.prefix("/inspect ", cmd_proxy)
     router.exact("/bounty", cmd_bounty)
     router.prefix("/bounty ", cmd_bounty)
+    router.exact("/purple", cmd_purple)
+    router.prefix("/purple ", cmd_purple)
+    router.exact("/contests", cmd_contests)
+    router.prefix("/contests ", cmd_contests)
+    router.exact("/kev", cmd_kev)
+    router.prefix("/kev ", cmd_kev)
     router.exact("/worker", cmd_worker)
     router.prefix("/worker ", cmd_worker)
     router.exact("/insight", cmd_insight)

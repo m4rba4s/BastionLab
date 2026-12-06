@@ -533,6 +533,39 @@ class FallbackProvider(LLMProvider):
             response, primary_exception = await self._call_provider(
                 call, self._primary, kwargs
             )
+            # Hydrogen-Sticky Rate-Limit & Demand Pacer:
+            # When gemini-4-hydrogen hits a transient RPM/TPM 429 or 503 spike (NOT hard daily/402 quota),
+            # pause smoothly (22s -> 40s) and retry Hydrogen itself instead of prematurely downgrading to Lite!
+            if (
+                not self._is_usable_response(response)
+                and type(self._primary).__name__ == "OpenAICompatProvider"
+                and os.environ.get("NANOBOT_DISABLE_STICKY_PACER") != "1"
+                and "hydrogen" in str(primary_model or "").lower()
+                and not (has_streamed and has_streamed[0])
+                and LLMProvider._classify_gemini_429(response.content) != "hard_quota"
+                and not LLMProvider.is_arrearage_response(response)
+            ):
+                for _pause_s in (22.0, 40.0):
+                    err_k = (response.error_kind or "").lower()
+                    err_txt = (response.content or "").lower()
+                    if err_k in ("rate_limit", "overloaded", "server_error", "timeout") or any(
+                        t in err_txt for t in ("429", "rate limit", "503", "high demand", "overloaded")
+                    ):
+                        logger.info(
+                            "Hydrogen-sticky pacer: pausing {:.0f}s to keep '{}' active instead of downgrading",
+                            _pause_s,
+                            primary_model,
+                        )
+                        await asyncio.sleep(_pause_s)
+                        response, primary_exception = await self._call_provider(
+                            call, self._primary, kwargs
+                        )
+                        if self._is_usable_response(response) or (
+                            LLMProvider._classify_gemini_429(response.content) == "hard_quota"
+                        ):
+                            break
+                    else:
+                        break
             if primary_exception is not None:
                 logger.warning(
                     "Primary model '{}' raised {} before responding",

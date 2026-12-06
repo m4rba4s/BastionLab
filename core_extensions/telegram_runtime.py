@@ -435,7 +435,7 @@ class TelegramConfig(Base):
     pool_timeout: float = 5.0
     streaming: bool = True
     # Enable inline keyboard buttons in Telegram messages.
-    inline_keyboards: bool = False
+    inline_keyboards: bool = True
     # Opt in to Bot API 10.1 sendRichMessage for richer markdown rendering.
     rich_messages: bool = False
     stream_edit_interval: float = Field(default=_STREAM_EDIT_INTERVAL_DEFAULT, ge=0.1)
@@ -2470,12 +2470,13 @@ class TelegramChannel(BaseChannel):
         )
         if not allowed:
             return
-        button_label = query.data or ""
-        await query.answer()
-        if isinstance(query_message, Message):
+        button_label = (query.data or "").strip()
+        await query.answer(text=f"⚡ {button_label[:54]}" if button_label else "⚡ Принято")
+        low_btn = button_label.lower()
+        if isinstance(query_message, Message) and ("approve " in low_btn or "cancel " in low_btn):
             with suppress(Exception):
                 await query_message.edit_reply_markup(reply_markup=None)
-        self.logger.debug("Inline button tap from {}: {}", sender_id, button_label)
+        self.logger.info("Inline button tap from {}: {}", sender_id, button_label)
         self._start_typing(str(chat_id))
         await self._handle_message(
             sender_id=sender_id,

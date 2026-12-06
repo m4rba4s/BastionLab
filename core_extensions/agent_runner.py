@@ -95,12 +95,14 @@ def evaluate_turn_cost_guard(
     usage: Any,
     *,
     billing_tier: str = "paid",
+    bounty_mode: bool = False,
 ) -> tuple[bool, str]:
     """
     Prevent runaway multi-iteration token/EUR burn within a single turn.
     - On `paid` tier: enforces strict 450k input token / €0.60 ceiling on flagship models
-      (`hydrogen`, `neon`, `carbon`, `pro`, `claude`, `opus`, `sonnet`) and 1.5M on cheap models.
-    - On `free` tier: €0.00 is billed; enforces only a generous 2.2M input-token runaway-loop guard.
+      (expanded to 1.2M / €1.50 when `bounty_mode=True` on `hydrogen` so multi-step code bounties
+      complete without mid-patch interruptions).
+    - On `free` tier: €0.00 is billed; enforces only a generous 2.5M input-token runaway-loop guard.
     Returns (tripped, human_reason).
     """
     if usage is None:
@@ -112,7 +114,8 @@ def evaluate_turn_cost_guard(
     tier_low = str(billing_tier or "paid").strip().lower()
 
     if tier_low == "free":
-        max_free_inp = int(os.environ.get("NANOBOT_MAX_FREE_TURN_INPUT_TOKENS", "2200000"))
+        default_free_cap = "2800000" if bounty_mode else "2200000"
+        max_free_inp = int(os.environ.get("NANOBOT_MAX_FREE_TURN_INPUT_TOKENS", default_free_cap))
         if inp >= max_free_inp:
             return True, (
                 f"Достигнут страховочный лимит итераций Free-Tier за один ход на `{model}`: "
@@ -122,14 +125,19 @@ def evaluate_turn_cost_guard(
 
     is_cheap = any(k in m_low for k in _CHEAP_MODEL_MARKERS)
     is_paid_heavy = (not is_cheap) and any(k in m_low for k in _PAID_MODEL_MARKERS)
+    is_hydrogen_bounty = bounty_mode and ("hydrogen" in m_low)
 
-    max_inp = int(
-        os.environ.get(
-            "NANOBOT_MAX_PAID_TURN_INPUT_TOKENS" if is_paid_heavy else "NANOBOT_MAX_CHEAP_TURN_INPUT_TOKENS",
-            "450000" if is_paid_heavy else "1500000",
+    if is_hydrogen_bounty:
+        max_inp = int(os.environ.get("NANOBOT_MAX_BOUNTY_HYDROGEN_INPUT_TOKENS", "1200000"))
+        max_eur = float(os.environ.get("NANOBOT_MAX_BOUNTY_HYDROGEN_EUR", "1.50"))
+    else:
+        max_inp = int(
+            os.environ.get(
+                "NANOBOT_MAX_PAID_TURN_INPUT_TOKENS" if is_paid_heavy else "NANOBOT_MAX_CHEAP_TURN_INPUT_TOKENS",
+                "450000" if is_paid_heavy else "1500000",
+            )
         )
-    )
-    max_eur = float(os.environ.get("NANOBOT_MAX_PAID_TURN_EUR", "0.60"))
+        max_eur = float(os.environ.get("NANOBOT_MAX_PAID_TURN_EUR", "0.60"))
 
     # Conservative upper-bound EUR pricing per 1M tokens (uncached input / cached input / output)
     if "carbon" in m_low or "opus" in m_low:
@@ -561,10 +569,17 @@ class AgentRunner:
                     cur_tier = get_active_tier()
                 except Exception:
                     cur_tier = "paid"
+                _is_bounty = False
+                try:
+                    from nanobot.agent.affect import has_active_staged_bounty
+                    _is_bounty = has_active_staged_bounty(spec.workspace)
+                except Exception:
+                    _is_bounty = False
                 guard_hit, guard_msg = evaluate_turn_cost_guard(
                     effective_model,
                     usage,
                     billing_tier=cur_tier,
+                    bounty_mode=_is_bounty,
                 )
                 if guard_hit:
                     logger.warning("Cost guard tripped on session {}: {}", spec.session_key, guard_msg)

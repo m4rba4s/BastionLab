@@ -1204,8 +1204,16 @@ class AgentLoop:
                 ephemeral=ephemeral,
                 run_extra_hooks_for_ephemeral=run_extra_hooks_for_ephemeral,
             ))
-            from nanobot.agent.affect import resolve_turn_max_iterations
+            from nanobot.agent.affect import has_active_staged_bounty, resolve_turn_max_iterations
             effective_max_iter = resolve_turn_max_iterations(self.workspace, self.max_iterations)
+            _bounty_rounds_used = int((session_metadata or {}).get("_auto_bounty_cont_rounds") or 0)
+            _can_auto_bounty_cont = (
+                pending_queue is not None
+                and session is not None
+                and not ephemeral
+                and _bounty_rounds_used < 3
+                and has_active_staged_bounty(self.workspace)
+            )
             result = await self.runner.run(AgentRunSpec(
                 initial_messages=None,
                 tools=effective_tools,
@@ -1243,10 +1251,14 @@ class AgentLoop:
                 injection_callback=_drain_pending,
                 terminal_injection_callback=_wait_for_pending,
                 continuation_callback=_goal_continue,
-                finalize_on_max_iterations=turn_continuation.should_finalize_on_max_iterations(
-                    pending_queue_available=pending_queue is not None and session is not None,
-                    session_metadata=session_metadata,
-                    message_metadata=request_metadata,
+                finalize_on_max_iterations=(
+                    False
+                    if _can_auto_bounty_cont
+                    else turn_continuation.should_finalize_on_max_iterations(
+                        pending_queue_available=pending_queue is not None and session is not None,
+                        session_metadata=session_metadata,
+                        message_metadata=request_metadata,
+                    )
                 ),
                 provider_state=provider_state,
                 llm_usage_source=source_from_request(
@@ -1264,12 +1276,16 @@ class AgentLoop:
         if session is not None and not ephemeral:
             session.provider_state = result.provider_state
         if result.stop_reason == "max_iterations":
-            logger.warning("Max iterations ({}) reached", self.max_iterations)
-            should_stream = turn_continuation.should_stream_budget_response(
-                stop_reason=result.stop_reason,
-                pending_queue_available=pending_queue is not None and session is not None,
-                session_metadata=session_metadata,
-                message_metadata=request_metadata,
+            logger.warning("Max iterations ({}) reached", effective_max_iter)
+            should_stream = (
+                False
+                if _can_auto_bounty_cont
+                else turn_continuation.should_stream_budget_response(
+                    stop_reason=result.stop_reason,
+                    pending_queue_available=pending_queue is not None and session is not None,
+                    session_metadata=session_metadata,
+                    message_metadata=request_metadata,
+                )
             )
             # Push final content through stream so streaming channels (e.g. Feishu)
             # update the card instead of leaving it empty.
@@ -2276,6 +2292,8 @@ class AgentLoop:
                         cur_preset_cfg = (
                             presets.get(cur_preset) if isinstance(cur_preset, str) else None
                         )
+                        if not turn_continuation.internal_continuation_inbound(ctx.msg.metadata):
+                            session.metadata.pop("_auto_bounty_cont_rounds", None)
                         if (
                             not is_session_preset_locked(session.metadata)
                             and cur_preset != "deep_research"
@@ -2299,6 +2317,7 @@ class AgentLoop:
                                 str(ctx.msg.content),
                                 cur_preset,
                                 context_tokens=ctx_tokens,
+                                workspace=self.workspace,
                             )
                             auto_preset = apply_affect_preset_modulation(self.workspace, auto_preset)
                             # On Free Tier, gemini-4-neon & gemini-4-carbon have limit=0; keep auto-routing on hydrogen
@@ -2314,6 +2333,11 @@ class AgentLoop:
                                     presets[auto_preset], "exclusive", False
                                 ):
                                     session.metadata[SESSION_MODEL_PRESET_LOCKED_KEY] = True
+                        elif cur_preset in ("main", "hydrogen", "hydrogen_low") and "hydrogen_high" in presets:
+                            from nanobot.agent.affect import has_active_staged_bounty
+                            if has_active_staged_bounty(self.workspace):
+                                session.provider_state = None
+                                session.metadata[SESSION_MODEL_PRESET_METADATA_KEY] = "hydrogen_high"
                     except Exception:
                         pass
                 runtime = self.runtime_for_session(session)
@@ -2469,7 +2493,81 @@ class AgentLoop:
         ctx.usage = result.usage
         ctx.delivery.record_usage(result.round_usages)
         if ctx.kind is TurnKind.USER:
-            await turn_continuation.maybe_continue_turn(ctx)
+            continued = await turn_continuation.maybe_continue_turn(ctx)
+            if not continued:
+                await self._maybe_auto_continue_bounty_turn(ctx)
+
+    async def _maybe_auto_continue_bounty_turn(self, ctx: TurnContext) -> bool:
+        """
+        Autonomous Self-Continuation for Code-Bounty & Engineering Runs:
+        When a turn hits `max_iterations` during an active code bounty (or bounty prompt),
+        pause briefly to cool down RPM/TPM windows and seamlessly queue the next slice
+        (up to 3 continuations = 4 slices x 55 steps = 220 tool calls) without asking for 'продолжай'.
+        """
+        if ctx.session is None or ctx.pending_queue is None or ctx.ephemeral:
+            return False
+        if ctx.stop_reason != "max_iterations":
+            ctx.session.metadata.pop("_auto_bounty_cont_rounds", None)
+            return False
+        try:
+            from nanobot.agent.affect import has_active_staged_bounty, is_code_bounty_prompt
+
+            is_bounty_flow = (
+                has_active_staged_bounty(self.workspace)
+                or is_code_bounty_prompt(str(ctx.msg.content))
+                or turn_continuation.internal_continuation_inbound(ctx.msg.metadata)
+            )
+            if not is_bounty_flow:
+                return False
+
+            max_slices = int(os.environ.get("NANOBOT_MAX_AUTO_BOUNTY_CONTINUATIONS", "3"))
+            rounds = int(ctx.session.metadata.get("_auto_bounty_cont_rounds") or 0)
+            if rounds >= max_slices:
+                ctx.session.metadata.pop("_auto_bounty_cont_rounds", None)
+                return False
+
+            pause_s = float(os.environ.get("NANOBOT_AUTO_CONT_PAUSE_S", "8.0"))
+            ctx.session.metadata["_auto_bounty_cont_rounds"] = rounds + 1
+            logger.info(
+                "Autonomous bounty continuation {}/{} scheduled after {:.1f}s breather pause (session={})",
+                rounds + 1,
+                max_slices,
+                pause_s,
+                ctx.session_key,
+            )
+            if pause_s > 0:
+                await asyncio.sleep(pause_s)
+
+            metadata = turn_continuation._internal_continuation_metadata(
+                ctx.msg.metadata,
+                run_started_at=ctx.visible_run_started_at,
+            )
+            content = (
+                f"[AUTONOMOUS CONTINUATION {rounds + 1}/{max_slices}] "
+                f"Выполнена автоматическая пауза {pause_s:.0f}с для охлаждения лимитов API. "
+                "Продолжай выполнение задачи с текущего чекпойнта на `gemini-4-hydrogen (high)` "
+                "до полной сборки, прохождения тестов и финального результата (`bounty_ctl.py package` / PR). "
+                "НЕ проси пользователя писать «продолжай» — доведи работу до конца автономно."
+            )
+            messages = turn_continuation._strip_terminal_assistant(ctx.all_messages, ctx.final_content)
+            ctx.msg.metadata[turn_continuation.INTERNAL_CONTINUATION_PENDING_META] = True
+            ctx.final_content = ""
+            ctx.all_messages = messages
+            ctx.suppress_response = True
+            await ctx.pending_queue.put(
+                dataclasses.replace(
+                    ctx.msg,
+                    sender_id=turn_continuation._GOAL_CONTINUATION_SENDER,
+                    content=content,
+                    media=[],
+                    metadata=metadata,
+                    session_key_override=ctx.session_key,
+                )
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Auto-bounty continuation skipped due to error: {}", exc)
+            return False
 
     async def _persist_turn(self, ctx: TurnContext) -> None:
         session = ctx.require_session()

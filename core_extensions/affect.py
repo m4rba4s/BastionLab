@@ -147,16 +147,56 @@ def build_security_rd_context(msg_text: str | None) -> str | None:
     return None
 
 
+CODE_BOUNTY_HYDROGEN_KEYWORDS = (
+    "баунти", "bounty", "кодбаунти", "expensify", "algora", "opire", "polar",
+    "pull request", "пулл-реквест", "pr #", "pr#", "github.com/", "issue #", "ишью",
+    "bounty_ctl", "worker_ctl", "cb_", "патч", "patch", "ветк", "branch",
+    "ассигн", "assign", "proposal", "пропозал", "jest", "pytest", "cargo test",
+    "go test", "npm test", "почини баг", "исправь баг", "package ",
+)
+
+
+def is_code_bounty_prompt(msg_text: str | None) -> bool:
+    """Return True when the prompt targets code-bounty / PR / repo engineering workflows."""
+    low = (msg_text or "").strip().lower()
+    if not low:
+        return False
+    return any(k in low for k in CODE_BOUNTY_HYDROGEN_KEYWORDS)
+
+
+def has_active_staged_bounty(workspace: Path | None) -> bool:
+    """Return True if workspace has at least one active STAGED_FOR_PATCH / PATCH_PACKAGED code bounty."""
+    if workspace is None:
+        return False
+    staged_dir = workspace / "income" / "bounty_staged"
+    if not staged_dir.is_dir():
+        return False
+    try:
+        for fp in staged_dir.glob("*.json"):
+            try:
+                rec = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(rec, dict) and rec.get("status") in ("STAGED_FOR_PATCH", "PATCH_PACKAGED"):
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        return False
+    return False
+
+
 def select_adaptive_preset(
     msg_text: str,
     current_preset: str | None = None,
     context_tokens: int = 0,
+    *,
+    workspace: Path | None = None,
 ) -> str:
     """
-    Strictly 3-Model Adaptive Router:
+    Strictly 3-Model Adaptive Router with Hydrogen-High Code-Bounty Lock:
+      0. Active Code Bounty / PR Engineering -> STRICTLY `hydrogen_high` (`gemini-4-hydrogen` high/xhigh)
       1. Default & Volume-Scaled Agentic Work -> Hydrogen (`gemini-4-hydrogen`: `hydrogen_low` / `main` / `hydrogen_high` / `hydrogen_extra`)
-      2. Deep Analysis, Multi-Step Reasoning & Research -> Neon (`gemini-4-neon`: `neon_low` / `neon` / `neon_high` / `neon_extra` / `deep_research`)
-      3. Hardcore Architecture, Low-Level Code/RE & Critical Tasks -> Carbon (`gemini-4-carbon`: `carbon_low` / `carbon` / `carbon_high` / `carbon_extra`)
+      2. Deep Analysis, Multi-Step Reasoning & Research -> Neon (`gemini-4-neon`)
+      3. Hardcore Architecture, Low-Level Code/RE & Critical Tasks -> Carbon (`gemini-4-carbon`)
     """
     raw = (msg_text or "").strip()
     length = len(raw)
@@ -195,6 +235,12 @@ def select_adaptive_preset(
     # Exclusive Deep Research lock keeps Neon xhigh active until explicitly switched off.
     if safe_current == "deep_research":
         return "deep_research"
+
+    # 1.5. CODE-BOUNTY HYDROGEN-HIGH LOCK:
+    # Always run code bounties, PR fixes & active staged bounty sessions exclusively on gemini-4-hydrogen (high/xhigh),
+    # never drifting to Carbon/Neon or downgrading to hydrogen_low/medium.
+    if is_code_bounty_prompt(raw) or has_active_staged_bounty(workspace):
+        return "hydrogen_extra" if ctx_tok >= 64_000 else "hydrogen_high"
 
     # 2. Short continuation words preserve the active valid preset for multi-turn continuity
     clean_words = re.sub(r"[^\w\sа-яё]", "", text).strip()
@@ -241,7 +287,9 @@ def select_adaptive_preset(
 
 
 def resolve_turn_max_iterations(workspace: Path, base_max: int) -> int:
-    """Closed-loop Affective Regulator: cap tool iterations when Anger signals strategy failure."""
+    """Closed-loop Affective Regulator: give full runway on active code bounties; otherwise cap on Anger."""
+    if has_active_staged_bounty(workspace):
+        return max(base_max, 55)
     state_file = workspace / "AFFECT.json"
     if not state_file.is_file():
         return base_max

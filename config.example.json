@@ -139,6 +139,20 @@
       "maxTokens": 65536,
       "contextWindowTokens": 131072
     },
+    "flash36_high": {
+      "provider": "gemini",
+      "model": "gemini-3.6-flash",
+      "reasoningEffort": "high",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
+    "flash35_high": {
+      "provider": "gemini",
+      "model": "gemini-3.5-flash",
+      "reasoningEffort": "high",
+      "maxTokens": 65536,
+      "contextWindowTokens": 131072
+    },
     "flash_high": {
       "provider": "gemini",
       "model": "gemini-3.5-flash-lite",
@@ -151,18 +165,16 @@
     "defaults": {
       "modelPreset": "hydrogen_high",
       "reasoningEffort": "high",
-      "maxToolIterations": 25,
+      "maxToolIterations": 55,
       "idleCompactAfterMinutes": 360,
       "fallbackModels": [
         "hydrogen_high",
         "main",
         "hydrogen_low",
-        "neon_low",
-        "carbon_low",
+        "flash36_high",
+        "flash35_high",
         "flash_high",
-        "emergency_fallback",
-        "emergency_fallback_3",
-        "emergency_fallback_5"
+        "emergency_fallback"
       ],
       "dream": {
         "enabled": true,
@@ -201,7 +213,7 @@
       "connectionPoolSize": 32,
       "poolTimeout": 5.0,
       "streaming": true,
-      "inlineKeyboards": false,
+      "inlineKeyboards": true,
       "richMessages": false,
       "streamEditInterval": 0.9,
       "webhookUrl": "",

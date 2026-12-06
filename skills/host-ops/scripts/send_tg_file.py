@@ -43,7 +43,122 @@ def _resolve_tg_creds() -> tuple[str, str]:
     return token, chat_id or "0000000000"
 
 
-def send_telegram_file(file_path: str, caption: str = "", as_photo: bool = False) -> dict:
+def _build_inline_markup(buttons: list[list[tuple[str, str]]] | None) -> str | None:
+    """Build Telegram InlineKeyboardMarkup JSON from rows of (label, callback_data) tuples."""
+    if not buttons:
+        return None
+    kb = []
+    for row in buttons:
+        row_items = []
+        for item in row:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                lbl, data = str(item[0])[:64], str(item[1])
+                # Telegram hard limit: callback_data <= 64 UTF-8 bytes
+                raw = data.encode("utf-8")[:64]
+                cb = raw.decode("utf-8", "ignore")
+                if lbl and cb:
+                    row_items.append({"text": lbl, "callback_data": cb})
+        if row_items:
+            kb.append(row_items)
+    if not kb:
+        return None
+    return json.dumps({"inline_keyboard": kb}, ensure_ascii=False)
+
+
+def _mirror_outbound_tg(source: str, text: str) -> None:
+    """Record proactive outbound messages into workspace memory/outbound_tg_mirror.jsonl."""
+    try:
+        import time as _t
+        ws = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+        mirror = os.path.join(ws, "memory", "outbound_tg_mirror.jsonl")
+        os.makedirs(os.path.dirname(mirror), exist_ok=True)
+        entry = {
+            "ts_utc": _t.strftime("%Y-%m-%d %H:%M UTC", _t.gmtime()),
+            "source": source or "send_tg_file",
+            "text": str(text or "")[:1200],
+        }
+        with open(mirror, "a", encoding="utf-8") as mf:
+            mf.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def send_telegram_text(
+    text: str,
+    buttons: list[list[tuple[str, str]]] | None = None,
+    parse_mode: str | None = None,
+    mirror_source: str = "proactive",
+) -> dict:
+    """Send a proactive Telegram text message with optional inline action buttons."""
+    token, chat_id = _resolve_tg_creds()
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload: dict = {
+        "chat_id": chat_id,
+        "text": str(text or "")[:4090],
+        "disable_web_page_preview": True,
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    markup = _build_inline_markup(buttons)
+    if markup:
+        payload["reply_markup"] = json.loads(markup)
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+    if res.get("ok") and mirror_source:
+        _mirror_outbound_tg(mirror_source, text)
+    return res
+
+
+def edit_telegram_message(
+    message_id: int,
+    text: str,
+    buttons: list[list[tuple[str, str]]] | None = None,
+    parse_mode: str | None = None,
+) -> dict:
+    """Live-update an existing Telegram message in place (used for % progress bars)."""
+    token, chat_id = _resolve_tg_creds()
+    url = f"https://api.telegram.org/bot{token}/editMessageText"
+    payload: dict = {
+        "chat_id": chat_id,
+        "message_id": int(message_id),
+        "text": str(text or "")[:4090],
+        "disable_web_page_preview": True,
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    markup = _build_inline_markup(buttons)
+    if markup:
+        payload["reply_markup"] = json.loads(markup)
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(4096).decode("utf-8", "ignore")
+        if "message is not modified" in raw.lower():
+            return {"ok": True, "not_modified": True}
+        return {"ok": False, "error": raw or f"HTTP {exc.code}"}
+
+
+def send_telegram_file(
+    file_path: str,
+    caption: str = "",
+    as_photo: bool = False,
+    buttons: list[list[tuple[str, str]]] | None = None,
+) -> dict:
     token, chat_id = _resolve_tg_creds()
     if not os.path.isfile(file_path):
         raise FileNotFoundError(f"File not found: {file_path}")
@@ -72,6 +187,15 @@ def send_telegram_file(file_path: str, caption: str = "", as_photo: bool = False
                 f"--{boundary}\r\n"
                 f'Content-Disposition: form-data; name="caption"\r\n\r\n'
                 f"{caption[:1024]}\r\n"
+            ).encode("utf-8")
+        )
+    markup = _build_inline_markup(buttons)
+    if markup:
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="reply_markup"\r\n\r\n'
+                f"{markup}\r\n"
             ).encode("utf-8")
         )
     parts.append(
@@ -149,7 +273,12 @@ def send_telegram_media_group(image_blobs: list[bytes], caption: str = "") -> di
         return json.loads(resp.read().decode("utf-8"))
 
 
-def send_telegram_photo_smart(file_path: str, caption: str = "", max_slices: int = 4) -> dict:
+def send_telegram_photo_smart(
+    file_path: str,
+    caption: str = "",
+    max_slices: int = 4,
+    buttons: list[list[tuple[str, str]]] | None = None,
+) -> dict:
     """
     Deliver any screenshot inline into Telegram chat as crisp readable photo(s):
       - Short screenshots (<= 2100px tall): sent as a single inline photo.
@@ -175,7 +304,7 @@ def send_telegram_photo_smart(file_path: str, caption: str = "", max_slices: int
                 img.save(tf, format="PNG", optimize=True)
                 tmp_single = tf.name
             try:
-                return send_telegram_file(tmp_single, caption=caption, as_photo=True)
+                return send_telegram_file(tmp_single, caption=caption, as_photo=True, buttons=buttons)
             finally:
                 try:
                     os.unlink(tmp_single)
@@ -189,11 +318,9 @@ def send_telegram_photo_smart(file_path: str, caption: str = "", max_slices: int
         y = 0
         while y < img.height and len(blobs) < max_slices:
             bottom = min(img.height, y + slice_h)
-            # Avoid tiny trailing sliver < 280px by merging or skipping if mostly blank
             if bottom - y < 280 and blobs:
                 break
             crop = img.crop((0, y, img.width, bottom))
-            # Skip pure blank/solid-color footer slices
             if blobs and ImageStat.Stat(crop.convert("L")).stddev[0] < 1.8:
                 break
             buf = io.BytesIO()
@@ -208,41 +335,90 @@ def send_telegram_photo_smart(file_path: str, caption: str = "", max_slices: int
                 tf.write(blobs[0])
                 tmp_one = tf.name
             try:
-                return send_telegram_file(tmp_one, caption=caption, as_photo=True)
+                return send_telegram_file(tmp_one, caption=caption, as_photo=True, buttons=buttons)
             finally:
                 try:
                     os.unlink(tmp_one)
                 except OSError:
                     pass
         elif len(blobs) >= 2:
-            return send_telegram_media_group(blobs, caption=caption)
+            res = send_telegram_media_group(blobs, caption=caption)
+            if buttons:
+                try:
+                    send_telegram_text("⚡ Быстрое действие по анкете выше:", buttons=buttons, mirror_source="")
+                except Exception:
+                    pass
+            return res
     except Exception as exc:
         msg = f"{type(exc).__name__}: {exc}".lower()
         if "decompression" in msg or "40mp" in msg or "pixel" in msg:
             raise
 
     try:
-        return send_telegram_file(file_path, caption=caption, as_photo=True)
+        return send_telegram_file(file_path, caption=caption, as_photo=True, buttons=buttons)
     except Exception:
-        return send_telegram_file(file_path, caption=caption, as_photo=False)
+        return send_telegram_file(file_path, caption=caption, as_photo=False, buttons=buttons)
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--photo"]
-    as_photo = "--photo" in sys.argv[1:]
-
-    if not args:
-        print("Usage: send_tg_file.py <file_path> [caption] [--photo]")
+    raw_argv = sys.argv[1:]
+    if not raw_argv:
+        print(
+            "Usage:\n"
+            "  send_tg_file.py <file_path> [caption] [--photo] [--btn \"Label|/cmd\"]...\n"
+            "  send_tg_file.py --text \"Message\" [--btn \"Label|/cmd\"]..."
+        )
         sys.exit(1)
 
-    file_path = args[0]
-    caption = " ".join(args[1:]) if len(args) > 1 else ""
+    as_photo = False
+    text_mode: str | None = None
+    btn_specs: list[tuple[str, str]] = []
+    positional: list[str] = []
+
+    i = 0
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok == "--photo":
+            as_photo = True
+            i += 1
+        elif tok == "--text" and i + 1 < len(raw_argv):
+            text_mode = raw_argv[i + 1]
+            i += 2
+        elif tok == "--btn" and i + 1 < len(raw_argv):
+            spec = raw_argv[i + 1]
+            if "|" in spec:
+                lbl, cb = spec.split("|", 1)
+                btn_specs.append((lbl.strip(), cb.strip()))
+            else:
+                btn_specs.append((spec.strip(), spec.strip()))
+            i += 2
+        else:
+            positional.append(tok)
+            i += 1
+
+    # Group inline buttons in neat rows of 2
+    buttons = [btn_specs[j : j + 2] for j in range(0, len(btn_specs), 2)] if btn_specs else None
 
     try:
+        if text_mode is not None:
+            res = send_telegram_text(text_mode, buttons=buttons, mirror_source="jenny_cli")
+            if res.get("ok"):
+                mid = (res.get("result") or {}).get("message_id")
+                print(f"[OK] Sent Telegram message (msg_id={mid}, buttons={len(btn_specs)})")
+                return
+            print(f"[ERROR] Telegram API response: {res}", file=sys.stderr)
+            sys.exit(1)
+
+        if not positional:
+            print("[ERROR] Missing <file_path> or --text", file=sys.stderr)
+            sys.exit(1)
+
+        file_path = positional[0]
+        caption = " ".join(positional[1:]) if len(positional) > 1 else ""
         res = (
-            send_telegram_photo_smart(file_path, caption=caption)
+            send_telegram_photo_smart(file_path, caption=caption, buttons=buttons)
             if as_photo
-            else send_telegram_file(file_path, caption=caption, as_photo=False)
+            else send_telegram_file(file_path, caption=caption, as_photo=False, buttons=buttons)
         )
         if res.get("ok"):
             print(f"[OK] Sent '{os.path.basename(file_path)}' to Telegram")
@@ -250,7 +426,7 @@ def main():
             print(f"[ERROR] Telegram API response: {res}", file=sys.stderr)
             sys.exit(1)
     except Exception as e:
-        print(f"[ERROR] Failed to send file: {e}", file=sys.stderr)
+        print(f"[ERROR] Failed to send: {e}", file=sys.stderr)
         sys.exit(1)
 
 

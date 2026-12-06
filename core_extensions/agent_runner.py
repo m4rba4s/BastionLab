@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from copy import deepcopy
@@ -83,6 +84,59 @@ def _restore_outer_whitespace(content: str, original: str | None) -> str:
     leading = original[:leading_size]
     trailing = original[-trailing_size:] if trailing_size else ""
     return f"{leading}{content}{trailing}"
+
+
+_PAID_MODEL_MARKERS = ("hydrogen", "neon", "carbon", "pro", "claude", "gpt-4", "o1", "o3", "opus", "sonnet")
+_CHEAP_MODEL_MARKERS = ("flash-lite", "3.5-flash", "3.6-flash", "-mini", "_mini", "haiku")
+
+
+def evaluate_turn_cost_guard(model: str | None, usage: Any) -> tuple[bool, str]:
+    """
+    Prevent runaway multi-iteration paid-model token burn within a single turn.
+    Returns (tripped, human_reason).
+    """
+    if usage is None:
+        return False, ""
+    inp = int(getattr(usage, "input_tokens", 0) or 0)
+    outp = int(getattr(usage, "output_tokens", 0) or 0)
+    cached = int(getattr(usage, "cache_read_tokens", 0) or 0)
+    m_low = str(model or "").lower()
+
+    is_cheap = any(k in m_low for k in _CHEAP_MODEL_MARKERS)
+    is_paid_heavy = (not is_cheap) and any(k in m_low for k in _PAID_MODEL_MARKERS)
+
+    max_inp = int(
+        os.environ.get(
+            "NANOBOT_MAX_PAID_TURN_INPUT_TOKENS" if is_paid_heavy else "NANOBOT_MAX_CHEAP_TURN_INPUT_TOKENS",
+            "450000" if is_paid_heavy else "1500000",
+        )
+    )
+    max_eur = float(os.environ.get("NANOBOT_MAX_PAID_TURN_EUR", "0.60"))
+
+    # Conservative upper-bound EUR pricing per 1M tokens (uncached input / cached input / output)
+    if "carbon" in m_low or "opus" in m_low:
+        in_rate, cache_rate, out_rate = 5.0, 0.5, 25.0
+    elif "neon" in m_low or "pro" in m_low or "sonnet" in m_low:
+        in_rate, cache_rate, out_rate = 2.5, 0.25, 12.0
+    elif "hydrogen" in m_low:
+        in_rate, cache_rate, out_rate = 1.25, 0.125, 6.0
+    else:
+        in_rate, cache_rate, out_rate = 0.15, 0.02, 0.60
+
+    uncached = max(0, inp - cached)
+    est_eur = (uncached * in_rate + cached * cache_rate + outp * out_rate) / 1_000_000.0
+
+    if inp >= max_inp:
+        return True, (
+            f"Достигнут лимит токенов за один ход на `{model}`: "
+            f"`{inp:,}` input / `{outp:,}` output (~`€{est_eur:.3f}`, cap=`{max_inp:,}`)."
+        )
+    if is_paid_heavy and est_eur >= max_eur:
+        return True, (
+            f"Достигнут бюджетный потолок за один ход на платной модели `{model}`: "
+            f"~`€{est_eur:.3f}` >= `€{max_eur:.2f}` (`{inp:,}` in / `{outp:,}` out)."
+        )
+    return False, ""
 
 
 @dataclass(slots=True)
@@ -480,6 +534,21 @@ class AgentRunner:
                 context.streamed_reasoning = True
 
             if response.should_execute_tools:
+                guard_hit, guard_msg = evaluate_turn_cost_guard(spec.runtime.model, usage)
+                if guard_hit:
+                    logger.warning("Cost guard tripped on session {}: {}", spec.session_key, guard_msg)
+                    final_content = (
+                        f"🛑 **[BUDGET CIRCUIT BREAKER | ЗАЩИТА ОТ СЛИВА БАЛАНСА]**\n"
+                        f"{guard_msg}\n"
+                        f"Текущий прогресс сохранён в чекпойнте. Если нужно продолжить — подтверди явно или переключись на бесплатную модель."
+                    )
+                    stop_reason = "cost_guard_triggered"
+                    self._append_final_message(messages, final_content)
+                    context.final_content = final_content
+                    context.stop_reason = stop_reason
+                    await hook.after_iteration(context)
+                    break
+
                 context.tool_calls = list(response.tool_calls)
                 if hook.wants_streaming():
                     await hook.on_stream_end(context, resuming=True)

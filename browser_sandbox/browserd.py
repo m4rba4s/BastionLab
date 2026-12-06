@@ -43,10 +43,26 @@ from proxy_tap import (
     build_har_export,
 )
 from stealth_human import (
+    attempt_native_captcha_click,
+    detect_captcha_challenge,
     detect_outbound_timezone,
     dismiss_cookie_banners,
     human_fill,
     human_move_and_click,
+)
+
+_CONFIRMATION_TEXT_RX = re.compile(
+    r"(thank you for applying|thanks for applying|application (?:has been )?(?:received|submitted|sent|complete)|"
+    r"we(?:'ve| have) received your application|successfully submitted|confirmation number|"
+    r"děkujeme za (?:váš zájem|vaši odpověď|přihlášku)|odpověď byla odeslána|přihláška byla odeslána|"
+    r"ďakujeme za (?:váš záujem|vašu reakciu)|životopis bol odoslaný|reakcia bola odoslaná|"
+    r"obrigado pela sua candidatura|candidatura enviada|candidatura submetida|recebemos a sua candidatura|"
+    r"account created|verify your email|check your email|welcome to)",
+    re.IGNORECASE,
+)
+_CONFIRMATION_URL_RX = re.compile(
+    r"(thank[-_]?you|confirm|confirmation|success|submitted|applied|complete|welcome|verify)",
+    re.IGNORECASE,
 )
 
 LISTEN_HOST = os.environ.get("AEGIS_LISTEN_HOST", "0.0.0.0")
@@ -413,7 +429,7 @@ class BrowserManager:
             ctx_kwargs: dict[str, Any] = {
                 "viewport": {"width": 1920, "height": 1080},
                 "locale": "en-US",
-                "timezone_id": self._tz or "UTC",
+                "timezone_id": self._tz or "Europe/Remote",
                 "service_workers": "block",  # Prevent ServiceWorker route-interception bypass
             }
             if prof_path.is_file():
@@ -485,6 +501,8 @@ class BrowserManager:
             "session_id": sess.session_id,
             "url": raw.get("url", ""),
             "title": raw.get("title", ""),
+            "summary": str(raw.get("summary") or "")[:3000],
+            "form_errors": list(raw.get("form_errors") or []),
             "refs_count": len(public_elements),
             "tokens_est": len(snapshot_txt) // 4,
             "snapshot": snapshot_txt,
@@ -629,6 +647,10 @@ async def handle_open(request: web.Request) -> web.Response:
     if not ok:
         return web.json_response({"error": "SSRF_BLOCKED", "detail": reason}, status=403)
 
+    if profile == "auto":
+        host = (urllib.parse.urlparse(url).hostname or "default").lower().lstrip("www.")
+        profile = f"site_{re.sub(r'[^a-z0-9_.-]', '_', host)[:64]}"
+
     sess = await MANAGER.get_or_create_session(session_id, profile=profile)
     async with sess.op_lock:
         sess.ssrf_aborts.clear()
@@ -646,8 +668,18 @@ async def handle_open(request: web.Request) -> web.Response:
             return web.json_response({"error": "SSRF_BLOCKED", "detail": sess.ssrf_aborts[-1]}, status=403)
 
         await dismiss_cookie_banners(sess.page)
+        captcha_info = await detect_captcha_challenge(sess.page)
+        if captcha_info.get("detected") and captcha_info.get("kind") in (
+            "cloudflare_interstitial",
+            "cloudflare_turnstile",
+        ):
+            cap_res = await attempt_native_captcha_click(sess.page, sess.mouse_pos, max_wait_s=6.0)
+            captcha_info = await detect_captcha_challenge(sess.page)
+            captcha_info["auto_attempt"] = cap_res
         await asyncio.sleep(0.2)
         data = await MANAGER.distill_session(sess, max_chars=int(body.get("max_chars") or 6800))
+        data["captcha"] = captcha_info
+        data["profile"] = sess.profile
         return web.json_response(data)
 
 
@@ -901,6 +933,29 @@ async def handle_submit(request: web.Request) -> web.Response:
         return web.json_response({"error": "BROWSER_SESSION_CLOSED_RESTAGE_REQUIRED"}, status=410)
 
     async with sess.op_lock:
+        # Step 1: Pre-submit CAPTCHA check + native Turnstile/checkbox click attempt
+        pre_cap = await detect_captcha_challenge(sess.page)
+        if pre_cap.get("detected"):
+            cap_try = await attempt_native_captcha_click(sess.page, sess.mouse_pos, max_wait_s=7.0)
+            if not cap_try.get("solved"):
+                shot_name = f"captcha_{app_id}.png"
+                await sess.page.screenshot(path=str(SHOTS_DIR / shot_name), full_page=False)
+                vnc_info = await MANAGER.toggle_vnc(True, ttl_seconds=600)
+                return web.json_response(
+                    {
+                        "error": "CAPTCHA_REQUIRED",
+                        "status": "captcha_required",
+                        "verified": False,
+                        "app_id": app_id,
+                        "url": sess.page.url,
+                        "captcha": cap_try,
+                        "screenshot_name": shot_name,
+                        "vnc": vnc_info,
+                    },
+                    status=428,
+                )
+
+        pre_url = sess.page.url
         submit_ref = record.get("submit_ref")
         if not submit_ref or submit_ref not in sess.elements_by_ref:
             await MANAGER.distill_session(sess)
@@ -911,26 +966,202 @@ async def handle_submit(request: web.Request) -> web.Response:
 
         loc = sess.page.locator(sess.elements_by_ref[submit_ref]["selector"]).first
         await human_move_and_click(sess.page, loc, sess.mouse_pos)
-        await asyncio.sleep(2.0)
+        try:
+            await sess.page.wait_for_load_state("networkidle", timeout=4000)
+        except Exception:
+            await asyncio.sleep(2.5)
+        await asyncio.sleep(0.8)
+
+        # Step 2: Post-submit CAPTCHA check
+        post_cap = await detect_captcha_challenge(sess.page)
+        if post_cap.get("detected"):
+            cap_try = await attempt_native_captcha_click(sess.page, sess.mouse_pos, max_wait_s=6.0)
+            if not cap_try.get("solved"):
+                shot_name = f"captcha_{app_id}.png"
+                await sess.page.screenshot(path=str(SHOTS_DIR / shot_name), full_page=False)
+                vnc_info = await MANAGER.toggle_vnc(True, ttl_seconds=600)
+                return web.json_response(
+                    {
+                        "error": "CAPTCHA_REQUIRED_POST_SUBMIT",
+                        "status": "captcha_required",
+                        "verified": False,
+                        "app_id": app_id,
+                        "url": sess.page.url,
+                        "captcha": cap_try,
+                        "screenshot_name": shot_name,
+                        "vnc": vnc_info,
+                    },
+                    status=428,
+                )
 
         shot_name = f"done_{app_id}.png"
         await sess.page.screenshot(path=str(SHOTS_DIR / shot_name), full_page=True)
         distilled = await MANAGER.distill_session(sess)
-        sess.staged_locked = False
+        post_url = sess.page.url
+        summary_text = str(distilled.get("summary") or "")
+        form_errors = list(distilled.get("form_errors") or [])
+        post_submits = [el["ref"] for el in (distilled.get("elements") or []) if el.get("submit_lock")]
 
+        # Step 3: Honest Post-Submit Proof Verification (NEVER fake submitted=True!)
+        url_changed = (post_url.rstrip("/") != pre_url.rstrip("/"))
+        url_confirmed = bool(_CONFIRMATION_URL_RX.search(post_url))
+        text_match = _CONFIRMATION_TEXT_RX.search(f"{distilled.get('title', '')} {summary_text}")
+        form_vanished = (not post_submits) and (not form_errors)
+
+        proof_signals: list[str] = []
+        if text_match:
+            proof_signals.append(f"confirmation_text:'{text_match.group(0)}'")
+        if url_confirmed:
+            proof_signals.append(f"confirmation_url:{post_url}")
+        elif url_changed and not form_errors:
+            proof_signals.append(f"url_redirected:{post_url}")
+        if form_vanished:
+            proof_signals.append("submit_form_closed_cleanly")
+
+        # Reject if visible validation errors remain and no explicit confirmation text appeared
+        if form_errors and not text_match:
+            return web.json_response(
+                {
+                    "error": "FORM_VALIDATION_FAILED",
+                    "status": "validation_failed",
+                    "verified": False,
+                    "app_id": app_id,
+                    "url": post_url,
+                    "form_errors": form_errors[:8],
+                    "screenshot_name": shot_name,
+                    "confirmation_excerpt": distilled["snapshot"][:700],
+                },
+                status=422,
+            )
+
+        if not proof_signals:
+            return web.json_response(
+                {
+                    "error": "SUBMIT_UNCONFIRMED",
+                    "status": "unconfirmed",
+                    "verified": False,
+                    "app_id": app_id,
+                    "url": post_url,
+                    "form_errors": form_errors[:8],
+                    "screenshot_name": shot_name,
+                    "confirmation_excerpt": distilled["snapshot"][:700],
+                },
+                status=422,
+            )
+
+        sess.staged_locked = False
         record["submitted"] = True
+        record["verified"] = True
+        record["proof_signals"] = proof_signals
         record["submitted_at"] = time.time()
         record["done_screenshot_name"] = shot_name
         rec_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
 
         return web.json_response({
             "status": "submitted",
+            "verified": True,
+            "proof_signals": proof_signals,
             "app_id": app_id,
-            "url": sess.page.url,
+            "url": post_url,
             "title": distilled["title"],
             "confirmation_excerpt": distilled["snapshot"][:900],
             "screenshot_name": shot_name,
         })
+
+
+async def handle_captcha_check(request: web.Request) -> web.Response:
+    """Inspect active tab for CAPTCHA, optionally try native click, and optionally launch OTP VNC."""
+    body = await request.json()
+    session_id = str(body.get("session_id") or "career").strip()
+    try_solve = bool(body.get("try_solve", True))
+    auto_vnc = bool(body.get("auto_vnc", False))
+    sess = MANAGER._sessions.get(session_id)
+    if sess is None or sess.page.is_closed():
+        return web.json_response({"error": "SESSION_NOT_FOUND"}, status=404)
+
+    async with sess.op_lock:
+        info = await detect_captcha_challenge(sess.page)
+        attempt = None
+        if info.get("detected") and try_solve:
+            attempt = await attempt_native_captcha_click(sess.page, sess.mouse_pos, max_wait_s=7.0)
+            info = await detect_captcha_challenge(sess.page)
+        vnc_info = None
+        shot_name = None
+        if info.get("detected"):
+            shot_name = f"captcha_{re.sub(r'[^a-zA-Z0-9_-]', '_', session_id)}_{int(time.time())}.png"
+            await sess.page.screenshot(path=str(SHOTS_DIR / shot_name), full_page=False)
+            if auto_vnc:
+                vnc_info = await MANAGER.toggle_vnc(True, ttl_seconds=600)
+        return web.json_response({
+            "session_id": session_id,
+            "url": sess.page.url,
+            "captcha": info,
+            "attempt": attempt,
+            "screenshot_name": shot_name,
+            "vnc": vnc_info,
+        })
+
+
+async def handle_render_pdf(request: web.Request) -> web.Response:
+    """Render clean ATS-parseable vector PDF from HTML using isolated Chromium CDP Page.printToPDF."""
+    body = await request.json()
+    raw_name = str(body.get("filename") or "Candidate_CV.pdf").strip()
+    html = str(body.get("html") or "")
+    if not html or len(html) > 512_000:
+        return web.json_response({"error": "INVALID_HTML_PAYLOAD"}, status=400)
+    if not raw_name or os.path.basename(raw_name) != raw_name or ".." in raw_name or "/" in raw_name or "\\" in raw_name:
+        return web.json_response({"error": "PATH_TRAVERSAL_BLOCKED"}, status=403)
+    if not raw_name.lower().endswith(".pdf"):
+        return web.json_response({"error": "INVALID_FILE_EXTENSION"}, status=400)
+
+    browser = await MANAGER.ensure_browser()
+    ctx = None
+    try:
+        ctx = await browser.new_context(service_workers="block", java_script_enabled=False)
+        page = await ctx.new_page()
+        # Strict offline isolation: zero outbound network calls during PDF rendering
+        async def _block_net(route: Any) -> None:
+            if route.request.url.startswith(("about:", "data:")):
+                await route.continue_()
+            else:
+                await route.abort("blockedbyclient")
+        await ctx.route("**/*", _block_net)
+        await page.set_content(html, wait_until="load", timeout=15000)
+        cdp = await ctx.new_cdp_session(page)
+        pdf_res = await cdp.send(
+            "Page.printToPDF",
+            {
+                "printBackground": True,
+                "preferCSSPageSize": True,
+                "paperWidth": 8.27,   # A4 width inches
+                "paperHeight": 11.69, # A4 height inches
+                "marginTop": 0.45,
+                "marginBottom": 0.45,
+                "marginLeft": 0.5,
+                "marginRight": 0.5,
+            },
+        )
+        pdf_bytes = base64.b64decode(pdf_res["data"])
+        STAGING_DIR.mkdir(parents=True, exist_ok=True)
+        dest = (STAGING_DIR / raw_name).resolve()
+        if dest.parent != STAGING_DIR.resolve():
+            return web.json_response({"error": "PATH_TRAVERSAL_BLOCKED"}, status=403)
+        dest.write_bytes(pdf_bytes)
+        dest.chmod(0o600)
+        return web.json_response({
+            "rendered": raw_name,
+            "bytes": len(pdf_bytes),
+            "content_b64": pdf_res["data"] if body.get("return_b64") else "",
+        })
+    except Exception as exc:
+        return web.json_response({"error": f"PDF_RENDER_FAILED: {exc}"}, status=500)
+    finally:
+        if ctx is not None:
+            try:
+                await ctx.close()
+            except Exception:
+                pass
+
 
 
 async def handle_cancel(request: web.Request) -> web.Response:
@@ -1228,6 +1459,8 @@ def main() -> None:
     app.router.add_post("/v1/open", handle_open)
     app.router.add_get("/v1/snapshot", handle_snapshot)
     app.router.add_post("/v1/upload_cv", handle_upload_cv)
+    app.router.add_post("/v1/render_pdf", handle_render_pdf)
+    app.router.add_post("/v1/captcha_check", handle_captcha_check)
     app.router.add_post("/v1/act", handle_act)
     app.router.add_post("/v1/stage", handle_stage)
     app.router.add_post("/v1/submit", handle_submit)

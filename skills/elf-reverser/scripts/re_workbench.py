@@ -609,9 +609,149 @@ def cmd_profile(target_arg: str) -> str:
     return "\n".join(lines)
 
 
+_RISKY_SINKS = frozenset({
+    "strcpy", "strcat", "sprintf", "vsprintf", "gets", "scanf", "sscanf", "memcpy", "memmove",
+    "system", "popen", "execve", "execl", "execvp", "dlopen", "mktemp", "tmpnam", "realpath",
+})
+
+
+def _lift_x86_to_pseudoc(func_name: str, insns: list[tuple[str, str, str]]) -> str:
+    """Lightweight deterministic x86_64/x86 instruction-to-pseudo-C lifter for LLM triage."""
+    out = [f"// Decompiled summary of {func_name} ({len(insns)} insns)"]
+    out.append(f"int64_t {func_name}(rdi, rsi, rdx, rcx, r8, r9) {{")
+    for addr, mnem, ops in insns[:120]:
+        m = mnem.lower()
+        o = ops.strip()
+        if m in ("endbr64", "nop", "nopw", "nopl"):
+            continue
+        if m == "call":
+            m_sym = re.search(r"<([^>]+)>", o)
+            target = m_sym.group(1).split("@")[0] if m_sym else o
+            out.append(f"    rax = {target}(rdi, rsi, rdx, rcx);  // @{addr}")
+        elif m in ("mov", "movabs", "movzx", "movsx", "movsxd") and "," in o:
+            dst, src = [x.strip() for x in o.split(",", 1)]
+            out.append(f"    {dst} = {src};")
+        elif m == "lea" and "," in o:
+            dst, src = [x.strip() for x in o.split(",", 1)]
+            out.append(f"    {dst} = &({src});")
+        elif m == "xor" and "," in o:
+            dst, src = [x.strip() for x in o.split(",", 1)]
+            out.append(f"    {dst} = 0;" if dst == src else f"    {dst} ^= {src};")
+        elif m in ("add", "sub", "and", "or", "imul") and "," in o:
+            dst, src = [x.strip() for x in o.split(",", 1)]
+            op_sym = {"add": "+=", "sub": "-=", "and": "&=", "or": "|=", "imul": "*="}[m]
+            out.append(f"    {dst} {op_sym} {src};")
+        elif m in ("cmp", "test") and "," in o:
+            lhs, rhs = [x.strip() for x in o.split(",", 1)]
+            out.append(f"    flags = ({lhs} {'&' if m == 'test' else '-'} {rhs});")
+        elif m.startswith("j"):
+            m_lbl = re.search(r"<([^>]+)>", o)
+            tgt = m_lbl.group(1) if m_lbl else o
+            cond_map = {
+                "jmp": "goto", "je": "if (ZF) goto", "jz": "if (ZF) goto",
+                "jne": "if (!ZF) goto", "jnz": "if (!ZF) goto",
+                "jg": "if (>) goto", "jge": "if (>=) goto", "jl": "if (<) goto", "jle": "if (<=) goto",
+                "ja": "if (u>) goto", "jae": "if (u>=) goto", "jb": "if (u<) goto", "jbe": "if (u<=) goto",
+            }
+            out.append(f"    {cond_map.get(m, f'if ({m}) goto')} {tgt};")
+        elif m in ("ret", "retq"):
+            out.append("    return rax;")
+        elif m == "syscall":
+            out.append("    rax = syscall(rax, rdi, rsi, rdx, r10, r8, r9);")
+    if len(insns) > 120:
+        out.append(f"    // ... ({len(insns) - 120} more instructions truncated)")
+    out.append("}")
+    return "\n".join(out)
+
+
+def cmd_decompile(binary_path: str, func_filter: str = "") -> str:
+    """Fast native ELF headless decompiler bridge (readelf + objdump + sink call-graph + pseudo-C lifter)."""
+    if not os.path.isfile(binary_path):
+        return f"❌ Binary not found: `{binary_path}`"
+
+    # 1. Security hardening flags via readelf
+    sec_flags = {"PIE": False, "NX": False, "RELRO": "None", "Canary": False}
+    try:
+        hdr = subprocess.run(["readelf", "-h", "-l", "-s", binary_path], capture_output=True, text=True, timeout=15).stdout
+        sec_flags["PIE"] = "DYN (Position-Independent" in hdr or "Type:                              DYN" in hdr
+        sec_flags["NX"] = "GNU_STACK" in hdr and "RWE" not in hdr
+        if "BIND_NOW" in hdr or "GNU_RELRO" in hdr:
+            sec_flags["RELRO"] = "Full" if "BIND_NOW" in hdr else "Partial"
+        sec_flags["Canary"] = "__stack_chk_fail" in hdr
+    except Exception:
+        pass
+
+    # 2. Disassemble functions via objdump -d -M intel
+    res = subprocess.run(
+        ["objdump", "-d", "-M", "intel", binary_path],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        return f"❌ `objdump` failed: `{res.stderr[:300]}`"
+
+    funcs: dict[str, list[tuple[str, str, str]]] = {}
+    call_graph: dict[str, list[str]] = {}
+    sink_hits: list[str] = []
+    cur_func = ""
+    func_hdr_rx = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:$")
+    insn_rx = re.compile(r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+)+\s*([a-zA-Z0-9_.]+)\s*(.*)$")
+
+    for line in res.stdout.splitlines():
+        mh = func_hdr_rx.match(line.strip())
+        if mh:
+            cur_func = mh.group(1)
+            funcs[cur_func] = []
+            call_graph[cur_func] = []
+            continue
+        if not cur_func:
+            continue
+        mi = insn_rx.match(line)
+        if mi:
+            addr, mnem, ops = mi.groups()
+            funcs[cur_func].append((addr, mnem, ops))
+            if mnem.lower() == "call":
+                ms = re.search(r"<([^>]+)>", ops)
+                if ms:
+                    callee = ms.group(1).split("@")[0]
+                    if callee not in call_graph[cur_func]:
+                        call_graph[cur_func].append(callee)
+                    if callee in _RISKY_SINKS:
+                        sink_hits.append(f"`{cur_func}` -> `{callee}()` (@0x{addr})")
+
+    # Filter out boilerplate CRT/PLT stubs unless explicitly requested
+    skip_prefixes = ("_", "frame_dummy", "register_tm", "deregister_tm", "completed.")
+    interesting = [
+        fn for fn in funcs
+        if (func_filter and func_filter.lower() in fn.lower())
+        or (not func_filter and not fn.endswith("@plt") and not fn.startswith(skip_prefixes) and len(funcs[fn]) >= 3)
+    ]
+    if not interesting:
+        interesting = [fn for fn in funcs if not fn.endswith("@plt")][:5]
+
+    lines = [
+        f"🧬 **[NATIVE HEADLESS DECOMPILER | `{os.path.basename(binary_path)}`]**",
+        f"• **Hardening**: `PIE={sec_flags['PIE']}` | `NX={sec_flags['NX']}` | `RELRO={sec_flags['RELRO']}` | `Canary={sec_flags['Canary']}`",
+        f"• **Functions Discovered**: `{len(funcs)}` | **Selected**: `{len(interesting[:4])}`",
+        f"• **Risky Sink Calls ({len(sink_hits)})**: " + (", ".join(sink_hits[:8]) if sink_hits else "✅ none detected"),
+    ]
+    for fn in interesting[:4]:
+        callees = ", ".join(call_graph.get(fn, [])[:8]) or "leaf"
+        lines.append(f"\n### Function `{fn}` (calls: {callees})")
+        lines.append("```c")
+        lines.append(_lift_x86_to_pseudoc(fn, funcs[fn]))
+        lines.append("```")
+    return "\n".join(lines)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="RE, Emulation, SMT, Compiler & Telemetry Workbench")
-    parser.add_argument("action", choices=["asm", "disasm", "emu", "smt", "mba", "compile", "profile"], help="Workbench mode")
+    parser = argparse.ArgumentParser(description="RE, Emulation, SMT, Compiler, Decompiler & Telemetry Workbench")
+    parser.add_argument(
+        "action",
+        choices=["asm", "disasm", "emu", "smt", "mba", "compile", "profile", "decompile"],
+        help="Workbench mode",
+    )
     parser.add_argument("args", nargs="+", help="Mode arguments")
     parsed = parser.parse_args()
 
@@ -643,6 +783,10 @@ def main() -> None:
         print(cmd_compile(target_os, src))
     elif act == "profile":
         print(cmd_profile(" ".join(rest)))
+    elif act == "decompile":
+        bin_path = rest[0]
+        fn_filter = rest[1] if len(rest) > 1 else ""
+        print(cmd_decompile(bin_path, func_filter=fn_filter))
 
 
 if __name__ == "__main__":

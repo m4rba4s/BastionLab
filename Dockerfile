@@ -39,6 +39,7 @@ COPY --chown=nanobot:nanobot core_extensions/agent_memory.py /home/nanobot/.loca
 COPY --chown=nanobot:nanobot core_extensions/session_manager.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/session/manager.py
 COPY --chown=nanobot:nanobot core_extensions/agent_loop.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/loop.py
 COPY --chown=nanobot:nanobot core_extensions/agent_runner.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/runner.py
+COPY --chown=nanobot:nanobot core_extensions/agent_progress_hook.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/progress_hook.py
 COPY --chown=nanobot:nanobot core_extensions/agent_tools_self.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/agent/tools/self.py
 COPY --chown=nanobot:nanobot core_extensions/command_builtin.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/command/builtin.py
 COPY --chown=nanobot:nanobot core_extensions/key_tier.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/providers/key_tier.py

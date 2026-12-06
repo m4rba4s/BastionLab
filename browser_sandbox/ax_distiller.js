@@ -123,12 +123,12 @@
     const combined = `${label} ${el.getAttribute("name") || ""} ${el.id || ""} ${el.getAttribute("data-ui") || ""}`.toLowerCase();
     // Never lock navigation links or "Apply for this job" anchor tags that merely open the form
     if (tag === "a") return false;
-    if (/\b(search|filter|cookie|accept|reject|login|sign in|next step|continue)\b/i.test(combined)) {
+    if (/\b(search|filter|cookie|accept|reject|next step|continue|hledat|hľadať|pesquisar)\b/i.test(combined)) {
       return false;
     }
     if (type === "submit") return true;
     if ((tag === "button" || el.getAttribute("role") === "button") &&
-        /\b(submit|submit application|send application|apply now|complete application|отправить заявку|отправить)\b/i.test(combined)) {
+        /(submit|submit application|send application|apply now|complete application|odeslat|odoslať|enviar candidatura|submeter|candidatar-me|create account|sign up|register|registrovat|registrovať|registar|criar conta|отправить заявку|отправить)/i.test(combined)) {
       return true;
     }
     return false;
@@ -237,10 +237,30 @@
     if (elements.length >= 90) break;
   }
 
+  const formErrors = [];
+  const errSeen = new Set();
+  const errNodes = document.querySelectorAll(
+    '[role="alert"], [aria-invalid="true"], .error, .field-error, .invalid-feedback, .form-error, [class*="error-message"], [class*="ErrorMessage"]'
+  );
+  for (const en of errNodes) {
+    if (isHidden(en, false)) continue;
+    let txt = cleanText(en.innerText || en.textContent || "", 140);
+    if (!txt && en.getAttribute("aria-invalid") === "true") {
+      const lbl = resolveLabel(en);
+      txt = lbl ? `Invalid/required field: ${lbl}` : "Invalid form field";
+    }
+    if (txt && txt.length >= 3 && !errSeen.has(txt)) {
+      errSeen.add(txt);
+      formErrors.push(txt);
+      if (formErrors.length >= 12) break;
+    }
+  }
+
   return {
     url: String(window.location.href || ""),
     title: cleanText(document.title || "", 160),
     summary: extractVisibleSummary(3000),
+    form_errors: formErrors,
     elements
   };
 })()

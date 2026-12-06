@@ -359,7 +359,10 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
     tg_ok = False
     if send_telegram_file is not None:
         try:
-            send_telegram_file(str(patch_path), caption=caption, as_photo=False)
+            bounty_btns = [
+                [("✅ Открыть PR (Approve)", f"/bounty approve {bounty_id}"), ("❌ Отменить", f"/bounty cancel {bounty_id}")],
+            ]
+            send_telegram_file(str(patch_path), caption=caption, as_photo=False, buttons=bounty_btns)
             tg_ok = True
         except Exception:
             pass
@@ -677,6 +680,57 @@ def cmd_night_cycle() -> int:
     return 0
 
 
+def _expensify_preflight_gate(raw_target: str) -> tuple[bool, str]:
+    """
+    Zero-token hard pre-flight gate before staging any Expensify/App issue.
+    Prevents burning paid LLM tokens on issues lacking 'Help Wanted', already linked to a PR,
+    marked Reviewing/Internal, or crowded with >= 2 competing proposals.
+    """
+    m = re.search(r"expensify/app(?:/issues/|#)(\d{4,7})", raw_target, re.IGNORECASE)
+    if not m:
+        return True, "non_expensify"
+    issue_num = m.group(1)
+    try:
+        headers = {"User-Agent": "Nanobot-PreFlightGate/1.0", "Accept": "application/vnd.github+json"}
+        tok = _gh_token()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/Expensify/App/issues/{issue_num}",
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            issue = json.loads(resp.read().decode("utf-8", "ignore"))
+        if str(issue.get("state") or "").lower() != "open":
+            return False, f"Expensify/App#{issue_num} уже закрыт (state={issue.get('state')})."
+        labels = {str(l.get("name") or "").lower() for l in (issue.get("labels") or []) if isinstance(l, dict)}
+        if "help wanted" not in labels:
+            return False, f"Expensify/App#{issue_num} НЕ имеет лейбла 'Help Wanted' (текущие: {sorted(labels)}). По правилам Expensify proposals до Help Wanted игнорируются!"
+        for stop_lbl in ("reviewing", "internal", "awaiting payment", "weekly"):
+            if stop_lbl in labels and stop_lbl != "weekly":
+                return False, f"Expensify/App#{issue_num} имеет стоп-лейбл '{stop_lbl}'."
+        creq = urllib.request.Request(
+            f"https://api.github.com/repos/Expensify/App/issues/{issue_num}/comments?per_page=30",
+            headers=headers,
+        )
+        with urllib.request.urlopen(creq, timeout=10) as cresp:
+            comments = json.loads(cresp.read().decode("utf-8", "ignore"))
+        proposals = 0
+        for c in comments if isinstance(comments, list) else []:
+            body = str(c.get("body") or "")
+            author = str((c.get("user") or {}).get("login") or "").lower()
+            if re.search(r"(?:pull/|linked\s+pr|fixes\s+#\d+.*pull|pr\s+#\d{5,})", body, re.IGNORECASE):
+                if author not in ("melvinbot", "applause-bot"):
+                    return False, f"Expensify/App#{issue_num} уже имеет упомянутый/привязанный PR в комментариях!"
+            if "## proposal" in body.lower() and author not in ("melvinbot", "applause-bot", "expensify-chore-bot"):
+                proposals += 1
+        if proposals >= 2:
+            return False, f"Expensify/App#{issue_num} перенасыщен конкурентами: уже {proposals} чужих proposals."
+        return True, f"GREEN LIGHT (Help Wanted present, proposals={proposals})"
+    except Exception as exc:
+        return True, f"preflight_skipped:{exc}"
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if not argv or argv[0].lower() in ("status", "info"):
@@ -690,32 +744,40 @@ def main() -> int:
         cmd = ["python3", str(SCRIPT_DIR / "code_bounty_radar.py"), "scan", *extra]
         if lang:
             cmd.extend(["--lang", lang])
-        return subprocess.run(cmd).returncode
+        return subprocess.run(cmd, timeout=90).returncode
 
     if sub in ("expensify", "exp", "sniper"):
         if rest and (rest[0].lower() == "brief" or rest[0].lstrip("#").isdigit()):
             target = rest[1] if rest[0].lower() == "brief" and len(rest) > 1 else rest[0].lstrip("#")
-            return subprocess.run(["python3", str(SCRIPT_DIR / "expensify_sniper.py"), "brief", target]).returncode
-        return subprocess.run(["python3", str(SCRIPT_DIR / "expensify_sniper.py"), "scan", *rest]).returncode
+            return subprocess.run(["python3", str(SCRIPT_DIR / "expensify_sniper.py"), "brief", target], timeout=60).returncode
+        return subprocess.run(["python3", str(SCRIPT_DIR / "expensify_sniper.py"), "scan", *rest], timeout=60).returncode
 
     if sub in ("bug", "bugs", "huntr", "cve"):
-        return subprocess.run(["python3", str(SCRIPT_DIR / "bug_bounty_scanner.py"), *rest]).returncode
+        return subprocess.run(["python3", str(SCRIPT_DIR / "bug_bounty_scanner.py"), *rest], timeout=180).returncode
 
     if sub == "stage" and rest:
-        return subprocess.run(["python3", str(SCRIPT_DIR / "code_bounty_radar.py"), "stage", rest[0]]).returncode
+        force_stage = "--force" in rest
+        target_arg = next((a for a in rest if not a.startswith("--")), "")
+        if target_arg and not force_stage:
+            ok_gate, gate_reason = _expensify_preflight_gate(target_arg)
+            if not ok_gate:
+                print(f"⛔ **[PRE-FLIGHT BUDGET GATE BLOCK]** {gate_reason}")
+                print("💡 Чтобы сберечь бюджет и репутацию, стейджинг остановлен. (Обойти вручную: добавить `--force`).")
+                return 1
+        return subprocess.run(["python3", str(SCRIPT_DIR / "code_bounty_radar.py"), "stage", target_arg], timeout=180).returncode
 
     if sub in ("brief", "docs", "rules") and rest:
         raw_target = rest[0].strip()
         m_exp = re.search(r"expensify/app(?:/issues/|#)(\d{4,7})", raw_target, re.IGNORECASE)
         if m_exp:
-            return subprocess.run(["python3", str(SCRIPT_DIR / "expensify_sniper.py"), "brief", m_exp.group(1)]).returncode
-        return subprocess.run(["python3", str(SCRIPT_DIR / "repo_brief.py"), *rest]).returncode
+            return subprocess.run(["python3", str(SCRIPT_DIR / "expensify_sniper.py"), "brief", m_exp.group(1)], timeout=60).returncode
+        return subprocess.run(["python3", str(SCRIPT_DIR / "repo_brief.py"), *rest], timeout=90).returncode
 
     if sub in ("watch", "monitor", "prs"):
-        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "check", *rest]).returncode
+        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "check", *rest], timeout=90).returncode
 
     if sub in ("inbox", "reviews", "comments"):
-        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "inbox"]).returncode
+        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "inbox"], timeout=90).returncode
 
     if sub == "auto":
         return cmd_auto(rest[0] if rest else "status")
@@ -724,7 +786,7 @@ def main() -> int:
         raw_pr = rest[0].strip()
         m_pr_url = re.search(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)", raw_pr, re.IGNORECASE)
         norm_pr = f"{m_pr_url.group(1)}#{m_pr_url.group(2)}" if m_pr_url else raw_pr
-        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "pr", norm_pr]).returncode
+        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "pr", norm_pr], timeout=90).returncode
 
     if sub == "package" and rest:
         summary = " ".join(rest[1:]) if len(rest) > 1 else ""
@@ -738,7 +800,7 @@ def main() -> int:
 
     if sub in ("pulse", "briefing", "morning"):
         pulse_script = WORKSPACE / "skills" / "host-ops" / "scripts" / "executive_pulse.py"
-        return subprocess.run(["python3", str(pulse_script), *rest]).returncode
+        return subprocess.run(["python3", str(pulse_script), *rest], timeout=90).returncode
 
     if sub in ("sweep", "night", "hunt"):
         return cmd_night_cycle()
@@ -753,9 +815,9 @@ def main() -> int:
         "• `/bounty pr <owner/repo#num>` — полный разбор ревью, инлайн-комментов с `diff_hunk` и CI-ошибок\n"
         "• `/bounty auto [on|off|status]` — авто-пробуждение Дженни на новые ревью (фикс в песочнице -> «подтверждаю»)\n"
         "• `/bounty code [rust|python|go|c++]` — найти свежие платные задачи GitHub/Algora без чужих PR\n"
-        "• `/bounty stage <номер_или_url>` — Worker-First клон в `bounty-builder-sandbox` + авто-генерация `BRIEF.md`\n"
+        "• `/bounty stage <номер_или_url>` — Worker-First клон в `bounty-builder-sandbox` + Pre-Flight Budget Gate\n"
         "• `/bounty brief <id> [--refresh]` — обязательная документация, PR-шаблон, DCO/CLA, CI-команды и комменты issue\n"
-        "• `/bounty package <id> [описание]` — упаковать diff в `.patch` (с проверкой compliance & poison-guard)\n"
+        "• `/bounty package <id> [описание]` — упаковать diff в `.patch` (с кнопками Approve/Cancel в Telegram)\n"
         "• `/bounty approve <id>` / «подтверждаю» — открыть или обновить существующий PR (с DCO `-s` и опциональным ответом)\n"
         "• `/bounty cancel <id>` / `/bounty bug [owner/repo]` / `/bounty sweep`"
     )

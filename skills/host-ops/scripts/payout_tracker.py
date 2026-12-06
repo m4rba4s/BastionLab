@@ -37,10 +37,20 @@ try:
 except Exception:
     send_telegram_text = None
 
-# Public read-only L2 RPC endpoints & canonical USDC contracts (6 decimals)
+# Public read-only L2 RPC endpoints & canonical stablecoin contracts (6 decimals)
 EVM_CHAINS = (
-    ("Base", "https://mainnet.base.org", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
-    ("Arbitrum", "https://arb1.arbitrum.io/rpc", "0xaf88d065e77c8cC2239327C5EDb3A432268e5831"),
+    (
+        "Base",
+        "https://mainnet.base.org",
+        "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",  # USDC
+        "",  # no canonical native USDT on Base
+    ),
+    (
+        "Arbitrum",
+        "https://arb1.arbitrum.io/rpc",
+        "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",  # USDC
+        "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",  # USDT (Arbitrum One)
+    ),
 )
 _EVM_ADDR_RX = re.compile(r"^0x[a-fA-F0-9]{40}$")
 
@@ -70,21 +80,25 @@ def _rpc_call(rpc_url: str, method: str, params: list[Any], timeout: int = 8) ->
 
 
 def check_evm_watch_balances(address: str) -> dict[str, dict[str, float]]:
-    """Read-only ETH and USDC balance check on Base and Arbitrum (zero private keys!)."""
+    """Read-only ETH, USDC and USDT balance check on Base and Arbitrum (zero private keys!)."""
     if not _EVM_ADDR_RX.fullmatch(address or ""):
         return {}
     padded = address.lower().replace("0x", "").rjust(64, "0")
     bal_call_data = "0x70a08231" + padded  # ERC20 balanceOf(address)
     out: dict[str, dict[str, float]] = {}
-    for chain, rpc, usdc_addr in EVM_CHAINS:
+    for chain, rpc, usdc_addr, usdt_addr in EVM_CHAINS:
         try:
             eth_hex = _rpc_call(rpc, "eth_getBalance", [address, "latest"])
             eth_val = int(eth_hex, 16) / 1e18 if isinstance(eth_hex, str) and eth_hex.startswith("0x") else 0.0
             usdc_hex = _rpc_call(rpc, "eth_call", [{"to": usdc_addr, "data": bal_call_data}, "latest"])
             usdc_val = int(usdc_hex, 16) / 1e6 if isinstance(usdc_hex, str) and usdc_hex.startswith("0x") else 0.0
-            out[chain] = {"eth": round(eth_val, 6), "usdc": round(usdc_val, 2)}
+            usdt_val = 0.0
+            if usdt_addr:
+                usdt_hex = _rpc_call(rpc, "eth_call", [{"to": usdt_addr, "data": bal_call_data}, "latest"])
+                usdt_val = int(usdt_hex, 16) / 1e6 if isinstance(usdt_hex, str) and usdt_hex.startswith("0x") else 0.0
+            out[chain] = {"eth": round(eth_val, 6), "usdc": round(usdc_val, 2), "usdt": round(usdt_val, 2)}
         except Exception:
-            out[chain] = {"eth": -1.0, "usdc": -1.0}
+            out[chain] = {"eth": -1.0, "usdc": -1.0, "usdt": -1.0}
     return out
 
 
@@ -200,6 +214,10 @@ def main() -> int:
             old_usdc = float((prev_evm.get(chain) or {}).get("usdc", bals["usdc"]))
             if bals["usdc"] > old_usdc + 0.01:
                 alerts.append(f"💸 ВХОДЯЩИЙ ПЛАТЁЖ [{chain}]: +{bals['usdc'] - old_usdc:.2f} USDC (итого: {bals['usdc']:.2f} USDC)")
+        if bals.get("usdt", -1) >= 0:
+            old_usdt = float((prev_evm.get(chain) or {}).get("usdt", bals["usdt"]))
+            if bals["usdt"] > old_usdt + 0.01:
+                alerts.append(f"💸 ВХОДЯЩИЙ ПЛАТЁЖ [{chain}]: +{bals['usdt'] - old_usdt:.2f} USDT (итого: {bals['usdt']:.2f} USDT)")
         if bals.get("eth", -1) >= 0:
             old_eth = float((prev_evm.get(chain) or {}).get("eth", bals["eth"]))
             if bals["eth"] > old_eth + 0.0001:
@@ -232,7 +250,13 @@ def main() -> int:
 
     if watch_addr and evm_info:
         short_addr = f"{watch_addr[:6]}...{watch_addr[-4:]}"
-        parts = [f"{c}: {b['usdc']} USDC / {b['eth']} ETH" for c, b in evm_info.items() if b.get("usdc", -1) >= 0]
+        parts = []
+        for c, b in evm_info.items():
+            if b.get("eth", -1) >= 0:
+                if c == "Arbitrum":
+                    parts.append(f"{c}: {b['eth']} ETH / {b['usdt']} USDT / {b['usdc']} USDC")
+                else:
+                    parts.append(f"{c}: {b['eth']} ETH / {b['usdc']} USDC")
         lines.append(f"• Watch-Only L2 (`{short_addr}`): " + (" | ".join(parts) if parts else "RPC unavailable"))
     else:
         lines.append("• Watch-Only L2 Wallet: не подключён *(безопасно добавь публичный `WATCH_EVM_ADDRESS=0x...` в `.secrets.env` — без приватных ключей!)*")

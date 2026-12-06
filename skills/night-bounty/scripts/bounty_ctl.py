@@ -267,8 +267,8 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
     sbox = Path(sbox_raw) if sbox_raw else None
     diff_txt = ""
     if sbox is not None and sbox.is_dir():
-        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "add", "-N", "."], check=False)
-        diff_res = subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "diff"], capture_output=True, text=True, check=True)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "add", "-N", "."], check=False, timeout=15)
+        diff_res = subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "diff"], capture_output=True, text=True, check=True, timeout=20)
         diff_txt = diff_res.stdout.strip()
 
     if not diff_txt:
@@ -310,6 +310,7 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
                         capture_output=True,
                         text=True,
                         check=False,
+                        timeout=20,
                     )
                     if chk.returncode != 0:
                         print(f"⛔ [TRUST BOUNDARY BLOCK] Worker diff failed `git apply --check`: {chk.stderr.strip()[:240]}")
@@ -319,6 +320,7 @@ def cmd_package(bounty_id: str, summary: str = "") -> int:
                         input=candidate_diff + "\n",
                         text=True,
                         check=True,
+                        timeout=20,
                     )
                 diff_txt = candidate_diff
 
@@ -459,12 +461,14 @@ def cmd_approve(bounty_id: str) -> int:
             input=patch_txt,
             text=True,
             check=True,
+            timeout=20,
         )
         subprocess.run(
             ["git", *_SAFE_GIT_FLAGS, "-C", str(ephemeral_sbox), "apply", "-"],
             input=patch_txt,
             text=True,
             check=True,
+            timeout=20,
         )
         sbox = ephemeral_sbox
 
@@ -501,15 +505,15 @@ def cmd_approve(bounty_id: str) -> int:
 
         rules = rec.get("mandatory_rules") if isinstance(rec.get("mandatory_rules"), dict) else {}
         time.sleep(3)
-        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "checkout", "-B", branch_name], check=True)
-        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.name", os.environ.get("GIT_AUTHOR_NAME", "BastionLab Operator")], check=True)
-        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.email", os.environ.get("GIT_AUTHOR_EMAIL", "operator@example.com")], check=True)
-        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "add", "-A"], check=True)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "checkout", "-B", branch_name], check=True, timeout=20)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.name", os.environ.get("GIT_AUTHOR_NAME", "BastionLab Operator")], check=True, timeout=10)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "config", "user.email", os.environ.get("GIT_AUTHOR_EMAIL", "operator@example.com")], check=True, timeout=10)
+        subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "add", "-A"], check=True, timeout=20)
         commit_cmd = ["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "commit"]
         if rules.get("dco_required"):
             commit_cmd.append("-s")
         commit_cmd.extend(["-m", rec.get("summary") or f"fix: resolve #{rec['issue_number']}"])
-        subprocess.run(commit_cmd, check=True)
+        subprocess.run(commit_cmd, check=True, timeout=20)
         subprocess.run(["git", *_SAFE_GIT_FLAGS, "-C", str(sbox), "push", "--force", fork_clone, f"{branch_name}:{branch_name}"], env=git_env, check=True, timeout=45)
 
         # Check if an open PR already exists for this branch (clean update instead of HTTP 422!)
@@ -801,6 +805,10 @@ def main() -> int:
     if sub in ("pulse", "briefing", "morning"):
         pulse_script = WORKSPACE / "skills" / "host-ops" / "scripts" / "executive_pulse.py"
         return subprocess.run(["python3", str(pulse_script), *rest], timeout=90).returncode
+
+    if sub in ("autopilot", "money", "max"):
+        ap_script = WORKSPACE / "skills" / "host-ops" / "scripts" / "income_autopilot.py"
+        return subprocess.run(["python3", str(ap_script), *rest], timeout=180).returncode
 
     if sub in ("sweep", "night", "hunt"):
         return cmd_night_cycle()

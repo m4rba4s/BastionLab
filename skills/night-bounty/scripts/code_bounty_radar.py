@@ -123,21 +123,33 @@ def _extract_usd(*texts: str) -> int:
     return best
 
 
-def _extract_algora_comment_usd(comments_url: str) -> int:
+def _extract_algora_comment_usd(comments_url: str) -> tuple[int, bool]:
+    """
+    Inspect issue comments to extract live funded USD amount AND detect if already claimed/rewarded/PR-linked.
+    Returns (usd_amount, is_taken_or_closed).
+    """
     if not comments_url:
-        return 0
+        return 0, False
     try:
-        items = _gh_get(f"{comments_url}?per_page=5")
+        items = _gh_get(f"{comments_url}?per_page=15")
+        best_usd = 0
         for c in items or []:
             login = str((c.get("user") or {}).get("login") or "").lower()
             body = str(c.get("body") or "")
-            if "algora" in login or "polar" in login or "opire" in login or "bounty" in body.lower():
+            b_low = body.lower()
+            if any(k in login for k in ("algora", "polar", "opire")):
+                if any(done in b_low for done in ("bounty rewarded", "has been rewarded", "bounty cancelled", "bounty canceled", "paid to @")):
+                    return 0, True
                 val = _extract_usd(body)
-                if val > 0:
-                    return val
+                if val > best_usd:
+                    best_usd = val
+            else:
+                # Skip issues where another human already dropped a PR or /claim
+                if re.search(r"(/claim\s+#?\d+|github\.com/[^/\s]+/[^/\s]+/pull/\d+)", body, re.IGNORECASE):
+                    return 0, True
+        return best_usd, False
     except Exception:
-        pass
-    return 0
+        return 0, False
 
 
 def _load_submitted_bounty_map() -> dict[str, dict[str, Any]]:
@@ -199,48 +211,54 @@ def _worker_clone(clone_url: str, workspace_id: str) -> tuple[bool, str]:
 def scan_code_bounties(
     lang_filter: str = "",
     min_usd: int = 50,
-    limit: int = 10,
+    limit: int = 12,
     min_stars: int = _MIN_LEGIT_STARS,
 ) -> list[dict[str, Any]]:
     submitted_map = _load_submitted_bounty_map()
-    queries = [
-        (
-            'is:issue is:open no:assignee commenter:algora-pbc[bot] label:"💎 Bounty" -label:"💰 Rewarded" '
-            '-user:SecureBananaLabs -user:UnsafeLabs -user:IES-BoilerRoom -user:ClankerNation -user:limitlessprojects '
-            'comments:<16 sort:updated-desc'
-        ),
-        (
-            'is:issue is:open no:assignee label:bounty -label:"💰 Rewarded" '
-            '-user:SecureBananaLabs -user:UnsafeLabs -user:IES-BoilerRoom -user:ClankerNation -user:limitlessprojects '
-            'comments:<16 sort:updated-desc'
-        ),
+    scam_exclusions = (
+        '-user:UnsafeLabs -user:SecureBananaLabs -user:IES-BoilerRoom '
+        '-user:ClankerNation -user:limitlessprojects -"[wildcard]" -"Bounty 1 of" '
+        '-label:"AI only allowed - no humans" -label:"💰 Rewarded"'
+    )
+    paying_orgs = (
+        "org:golemcloud org:zio org:deskflow org:Mudlet org:CapSoftware org:mediar-ai "
+        "org:tscircuit org:triggerdotdev org:twentyhq org:calcom org:coollabsio "
+        "org:activepieces org:juspay org:antiwork org:SigNoz org:Formbricks org:keephq org:ComposioHQ"
+    )
+    queries: list[tuple[str, bool]] = [
+        # (query_string, trusted_platform_bot_channel)
+        (f'is:issue is:open no:assignee {paying_orgs} label:"💎 Bounty" -label:"💰 Rewarded" comments:<14 sort:created-desc', True),
+        (f"is:issue is:open no:assignee {paying_orgs} label:bounty -label:rewarded comments:<14 sort:created-desc", True),
+        (f"is:issue is:open no:assignee commenter:algora-pbc[bot] {scam_exclusions} comments:<15 sort:created-desc", True),
+        (f'is:issue is:open no:assignee "console.algora.io" {scam_exclusions} comments:<15 sort:updated-desc', True),
+        (f"is:issue is:open no:assignee label:bounty -repo:Expensify/App {scam_exclusions} comments:<14 sort:updated-desc", False),
     ]
     if lang_filter:
-        queries = [f"{q} language:{lang_filter}" for q in queries]
+        queries = [(f"{q} language:{lang_filter}", trusted) for q, trusted in queries]
 
-    raw_items: dict[str, dict[str, Any]] = {}
-    for idx, q in enumerate(queries):
+    raw_items: dict[str, tuple[dict[str, Any], bool]] = {}
+    for idx, (q, trusted_bot) in enumerate(queries):
         if idx > 0:
-            time.sleep(4.0)
+            time.sleep(1.5)
         enc = urllib.parse.quote(q)
         try:
-            data = _gh_get(f"https://api.github.com/search/issues?q={enc}&per_page=25")
+            data = _gh_get(f"https://api.github.com/search/issues?q={enc}&per_page=35")
             for it in data.get("items") or []:
                 url = str(it.get("html_url") or "")
                 if url and "/issues/" in url and url not in raw_items:
-                    raw_items[url] = it
+                    raw_items[url] = (it, trusted_bot)
         except Exception:
             continue
 
     has_tok = bool(_gh_token())
-    max_repo_calls = 40 if has_tok else 14
-    max_comment_calls = 20 if has_tok else 8
+    max_repo_calls = 55 if has_tok else 16
+    max_comment_calls = 35 if has_tok else 10
     comment_calls = 0
 
     repo_cache: dict[str, dict[str, Any] | None] = {}
     verified: list[dict[str, Any]] = []
 
-    for url, it in raw_items.items():
+    for url, (it, trusted_bot) in raw_items.items():
         if it.get("assignee") or it.get("assignees") or it.get("pull_request"):
             continue
 
@@ -252,8 +270,9 @@ def scan_code_bounties(
         labels_joined = " | ".join(label_names)
         if SKIP_LABEL_PATTERNS.search(labels_joined):
             continue
-        # Require an active bounty label so issues whose bounty was removed (e.g. labels=[]) are skipped!
-        if not ACTIVE_BOUNTY_LABEL_RX.search(labels_joined):
+
+        has_bounty_label = bool(ACTIVE_BOUNTY_LABEL_RX.search(labels_joined))
+        if not has_bounty_label and not trusted_bot:
             continue
 
         repo_api_url = str(it.get("repository_url") or "")
@@ -273,7 +292,7 @@ def scan_code_bounties(
         if HW_ONLY_PATTERNS.search(title + " " + body[:1500]):
             continue
 
-        # Verify repo legitimacy (stars >= 100, active within 90d, not fork/archived, not slop-farm)
+        # Verify repo legitimacy (stars >= 100, active within 90d, not fork/archived)
         if repo_slug not in repo_cache:
             if len(repo_cache) >= max_repo_calls:
                 continue
@@ -300,17 +319,21 @@ def scan_code_bounties(
         if open_issues > 500 and stars < 250:
             continue
 
-        title = str(it.get("title") or "")
         usd = _extract_usd(labels_joined, title, body)
-        if usd < min_usd and comment_calls < max_comment_calls:
+        taken = False
+        if (usd < min_usd or trusted_bot or comments > 0) and comment_calls < max_comment_calls:
             comment_calls += 1
-            usd = max(usd, _extract_algora_comment_usd(str(it.get("comments_url") or "")))
-        if usd < min_usd:
+            cmt_usd, taken = _extract_algora_comment_usd(str(it.get("comments_url") or ""))
+            usd = max(usd, cmt_usd)
+        if taken or usd < min_usd:
             continue
 
-        lang_bonus = 25 if lang.lower() in ("rust", "c", "c++", "go", "python") else 8
-        competition_penalty = min(35, comments * 2)
-        score = min(130, (usd // 10) + lang_bonus + min(30, stars // 150) - competition_penalty)
+        is_compact = size_kb <= 200_000
+        fast_win = is_compact and (75 <= usd <= 650) and comments <= 7
+        lang_bonus = 28 if lang.lower() in ("rust", "c", "c++", "go", "python", "typescript") else 8
+        compact_bonus = 22 if fast_win else (10 if is_compact else -18)
+        competition_penalty = min(35, comments * 3)
+        score = min(160, (usd // 12) + lang_bonus + compact_bonus + min(25, stars // 200) - competition_penalty)
 
         verified.append({
             "id": bid_cand,
@@ -322,13 +345,14 @@ def scan_code_bounties(
             "stars": stars,
             "comments": comments,
             "repo_size_kb": size_kb,
+            "fast_win": fast_win,
             "score": score,
             "url": url,
             "clone_url": f"https://github.com/{repo_slug}.git",
             "body_excerpt": body[:1600],
         })
 
-    verified.sort(key=lambda x: (x["score"], x["usd"]), reverse=True)
+    verified.sort(key=lambda x: (bool(x.get("fast_win")), x["score"], x["usd"]), reverse=True)
     top = verified[:limit]
     LIVE_BOUNTIES_JSON.parent.mkdir(parents=True, exist_ok=True)
     LIVE_BOUNTIES_JSON.write_text(json.dumps(top, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -518,8 +542,10 @@ def main() -> int:
 
     print(f"💰 **[CODE BOUNTY RADAR | НАЙДЕНО {len(items)} СВЕЖИХ НЕЗАКРЫТЫХ ЗАДАЧ С ВЫПЛАТАМИ]**")
     for idx, b in enumerate(items, 1):
+        fw = " ⚡FAST-WIN" if b.get("fast_win") else ""
+        sz_mb = round(int(b.get("repo_size_kb") or 0) / 1024.0, 1)
         print(
-            f"{idx}. **`${b['usd']}`** | **[{b['repo']}#{b['issue_number']}]** ({b['language']}, ★{b['stars']}, 💬{b['comments']})\n"
+            f"{idx}. **`${b['usd']}`**{fw} | **[{b['repo']}#{b['issue_number']}]** ({b['language']}, ~{sz_mb}MB, ★{b['stars']}, 💬{b['comments']})\n"
             f"   📌 {b['title'][:95]}\n"
             f"   🔗 `{b['url']}`"
         )

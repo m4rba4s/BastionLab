@@ -473,10 +473,20 @@ def _fill_and_stage_live(
     if not has_inputs:
         for el in elements:
             lbl = str(el.get("label") or "").lower()
+            href = str(el.get("href") or "").strip()
             if not el.get("submit_lock") and re.search(
                 r"(apply|apply for this job|apply now|reagovat|reagovať|odpovědět|odpovedať|poslať životopis|candidatar|submeter candidatura)",
                 lbl,
             ):
+                # If Apply is an anchor with an explicit URL (common on Profesia.sk, Jobs.cz, ITJobs.pt, Landing.jobs),
+                # navigate directly on the active tab so target="_blank" never strands sess.page!
+                if href.startswith(("http://", "https://")) or (href.startswith("/") and len(href) > 2):
+                    next_url = urllib.parse.urljoin(str(opened.get("url") or url), href)
+                    ncode, nopened = _rpc("POST", "/v1/open", {"url": next_url, "session_id": sid, "profile": "auto"})
+                    if ncode == 200 and isinstance(nopened, dict):
+                        opened = nopened
+                        elements = opened.get("elements") or []
+                        break
                 _rpc("POST", "/v1/act", {"session_id": sid, "actions": [{"op": "click", "ref": el["ref"]}, {"op": "wait", "seconds": 1.8}]})
                 _, opened = _rpc("GET", f"/v1/snapshot?session_id={urllib.parse.quote(sid)}")
                 elements = opened.get("elements") or []

@@ -83,7 +83,7 @@ DETECTION_PROFILES: tuple[tuple[tuple[str, ...], dict[str, Any]], ...] = (
         },
     ),
     (
-        ("reentrancy", "delegatecall", "slot0", "cpi", "solana", "solidity", "cwe-841"),
+        ("reentrancy", "delegatecall", "slot0", "cpi", "solana", "solidity", "cwe-841", "ecrecover"),
         {
             "mitre_id": "T1190",
             "tactic": "impact",
@@ -93,6 +93,32 @@ DETECTION_PROFILES: tuple[tuple[tuple[str, ...], dict[str, Any]], ...] = (
             "ebpf_probes": ["tracepoint:syscalls:sys_enter_sendto"],
             "http_pattern": "eth_sendRawTransaction",
             "yara_strings": ["delegatecall", "flashLoan", "call{value:"],
+        },
+    ),
+    (
+        ("github_actions", "pull_request_target", "workflow", "supply", "oidc", "docker.sock", "kubelet", "cwe-94"),
+        {
+            "mitre_id": "T1195.002",
+            "tactic": "initial-access",
+            "technique": "Compromise Software Supply Chain / CI-CD Runner Injection",
+            "logsource": ("linux", "process_creation"),
+            "proc_match": ["GITHUB_ENV", "GITHUB_OUTPUT", "/var/run/docker.sock", "ACTIONS_ID_TOKEN_REQUEST_URL"],
+            "ebpf_probes": ["tracepoint:syscalls:sys_enter_execve", "tracepoint:syscalls:sys_enter_openat"],
+            "http_pattern": "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "yara_strings": ["GITHUB_ENV", "GITHUB_OUTPUT", "/var/run/docker.sock"],
+        },
+    ),
+    (
+        ("privesc", "setuid", "unshare", "nsenter", "io_uring", "cwe-269", "cwe-732", "cwe-863", "cwe-281", "permission", "authorization"),
+        {
+            "mitre_id": "T1068",
+            "tactic": "privilege-escalation",
+            "technique": "Exploitation for Privilege Escalation / Authorization Boundary Bypass",
+            "logsource": ("linux", "process_creation"),
+            "proc_match": ["nsenter ", "unshare -r", "chmod u+s", "/etc/sudoers"],
+            "ebpf_probes": ["tracepoint:syscalls:sys_enter_setuid", "tracepoint:syscalls:sys_enter_unshare"],
+            "http_pattern": "/admin/",
+            "yara_strings": ["nsenter", "unshare", "/etc/shadow"],
         },
     ),
 )
@@ -150,9 +176,13 @@ def forge_detection_pack(
                 if len(yara_strs) >= 7:
                     break
 
-    # 1. Sigma YAML
+    # 1. pySigma-Compliant YAML (logsource-matched field + unescaped substring list under |contains)
     ls_prod, ls_cat = prof["logsource"]
-    sel_lines = "\n".join(f"            - '*{m}*'" for m in prof["proc_match"])
+    sigma_field = {
+        ("webserver", "proxy"): "c-uri|contains",
+        ("application", "evm_rpc"): "message|contains",
+    }.get((ls_prod, ls_cat), "CommandLine|contains")
+    sel_lines = "\n".join(f"            - '{str(m).replace(chr(39), chr(39)*2)}'" for m in prof["proc_match"])
     sigma_yaml = f"""title: Bastion Purple-APT Detection — {clean_subj}
 id: {det_uuid}
 status: experimental
@@ -167,7 +197,7 @@ logsource:
     category: {ls_cat}
 detection:
     selection:
-        CommandLine|contains:
+        {sigma_field}:
 {sel_lines}
     condition: selection
 falsepositives:
@@ -175,13 +205,16 @@ falsepositives:
 level: high
 """
 
-    # 2. YARA Rule
+    # 2. YARA Rule (with dynamic minimum match count so 1-string rules remain valid)
     yara_defs = []
     for idx, ys in enumerate(yara_strs[:6], 1):
         if ys == "\\x7fELF":
             continue
         esc = ys.replace("\\", "\\\\").replace('"', '\\"')
         yara_defs.append(f'        $s{idx} = "{esc}" ascii wide')
+    if not yara_defs:
+        yara_defs.append('        $s1 = "suspicious" ascii')
+    min_yara_hits = 2 if len(yara_defs) >= 2 else 1
     elf_cond = "uint32(0) == 0x464c457f and " if is_elf else ""
     yara_rule = f"""rule Bastion_Purple_{rule_ident[:40]} {{
     meta:
@@ -191,9 +224,9 @@ level: high
         mitre_attack = "{prof['mitre_id']}"
         sample_sha256 = "{bin_sha256 or 'n/a'}"
     strings:
-{chr(10).join(yara_defs) if yara_defs else '        $s1 = "suspicious" ascii'}
+{chr(10).join(yara_defs)}
     condition:
-        {elf_cond}filesize < 25MB and 2 of ($s*)
+        {elf_cond}filesize < 25MB and {min_yara_hits} of ($s*)
 }}
 """
 

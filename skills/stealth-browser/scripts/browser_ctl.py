@@ -806,140 +806,32 @@ def cmd_approve(app_id: str) -> int:
 
 
 def cmd_register(url: str, site_name: str = "") -> int:
-    """Open signup page with persistent domain profile, fill registration fields, handle Turnstile/CAPTCHA, and stage."""
-    import secrets as _sec
+    from browser_auth_ops import run_register
 
-    profile = json.loads(PROFILE_JSON.read_text(encoding="utf-8"))
-    host = (urllib.parse.urlparse(url).hostname or "site").lower().lstrip("www.")
-    sid = f"reg_{re.sub(r'[^a-z0-9]', '_', host)[:28]}"
-
-    code, opened = _rpc("POST", "/v1/open", {"url": url, "session_id": sid, "profile": "auto"})
-    if code != 200:
-        print(f"❌ Не удалось открыть страницу регистрации (`HTTP {code}`): `{opened}`")
-        return 1
-
-    # Generate strong random password stored strictly in local chmod-600 vault (never exported!)
-    pw = f"Bs!{_sec.token_urlsafe(12)}9a"
-    elements = opened.get("elements") or []
-    actions, unanswered = build_registration_actions(elements, profile, password=pw)
-
-    if actions:
-        acode, ares = _rpc("POST", "/v1/act", {"session_id": sid, "actions": actions})
-        if acode != 200:
-            print(f"❌ Ошибка заполнения формы регистрации (`HTTP {acode}`): `{ares}`")
-            return 1
-
-    # Run native Turnstile / checkbox attempt before staging
-    _rpc("POST", "/v1/captcha_check", {"session_id": sid, "try_solve": True, "auto_vnc": False})
-
-    scode, staged = _rpc("POST", "/v1/stage", {
-        "session_id": sid,
-        "company": site_name or host,
-        "role": f"Account Registration ({host})",
-    })
-    if scode != 200:
-        print(f"❌ Ошибка фиксации STAGE регистрации (`HTTP {scode}`): `{staged}`")
-        return 1
-
-    app_id = str(staged.get("app_id") or "")
-    vault = _load_token_vault()
-    now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
-    vault[app_id] = {
-        "approval_token": staged.get("approval_token", ""),
-        "session_id": sid,
-        "url": staged.get("url", url),
-        "company": site_name or host,
-        "role": f"Account Registration ({host})",
-        "screenshot_name": staged.get("screenshot_name", ""),
-        "staged_at": now_ts,
-        "expires_at": now_ts + _MAX_PENDING_AGE_S,
-        "submitted": False,
-        "is_registration": True,
-    }
-    _save_token_vault(vault)
-
-    # Persist credentials safely in chmod-600 local vault (never printed to stdout/logs)
-    acc_vault: dict[str, Any] = {}
-    if ACCOUNTS_VAULT.is_file():
-        try:
-            acc_vault = json.loads(ACCOUNTS_VAULT.read_text(encoding="utf-8"))
-        except Exception:
-            acc_vault = {}
-    acc_vault[host] = {
-        "site": site_name or host,
-        "url": url,
-        "email": profile.get("personal", {}).get("email", "operator@example.com"),
-        "password": pw,
-        "profile_name": opened.get("profile", "auto"),
-        "app_id": app_id,
-        "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-    }
-    ACCOUNTS_VAULT.parent.mkdir(parents=True, exist_ok=True)
-    ACCOUNTS_VAULT.write_text(json.dumps(acc_vault, ensure_ascii=False, indent=2), encoding="utf-8")
-    ACCOUNTS_VAULT.chmod(0o600)
-
-    btns = [
-        [("✅ Завершить регистрацию", f"/browse approve {app_id}"), ("❌ Отменить", f"/browse cancel {app_id}")],
-        [("🧩 Проверить капчу / VNC", f"/browse captcha {sid} --vnc")],
-    ]
-    _download_and_send_shot(
-        staged.get("screenshot_name", ""),
-        (
-            f"🔐 [REGISTRATION STAGED | {app_id}] {host}\n"
-            f"• Email: {acc_vault[host]['email']} | Пароль сохранён в локальный vault (0600)\n"
-            f"• Заполнено полей: {len(actions)} | Незаполнено: {len(unanswered)}\n"
-            f"👉 Жми кнопку ниже для подтверждения или открой VNC, если есть визуальная капча."
-        ),
-        buttons=btns,
+    return run_register(
+        url,
+        site_name=site_name,
+        profile_json=PROFILE_JSON,
+        accounts_vault=ACCOUNTS_VAULT,
+        max_pending_age_s=_MAX_PENDING_AGE_S,
+        rpc_fn=_rpc,
+        build_reg_fn=build_registration_actions,
+        load_vault_fn=_load_token_vault,
+        save_vault_fn=_save_token_vault,
+        send_shot_fn=_download_and_send_shot,
     )
-    print(f"🔐 **[REGISTRATION STAGED | `{app_id}`]** для `{host}` (email=`{acc_vault[host]['email']}`, filled=`{len(actions)}`, unanswered=`{len(unanswered)}`).")
-    return 0
 
 
 def cmd_captcha(session_id: str = "career", auto_vnc: bool = False) -> int:
-    code, res = _rpc("POST", "/v1/captcha_check", {"session_id": session_id, "try_solve": True, "auto_vnc": auto_vnc}, timeout=30)
-    if code != 200 or not isinstance(res, dict):
-        print(f"❌ CAPTCHA check failed (`HTTP {code}`): `{res}`")
-        return 1
-    cap = res.get("captcha") or {}
-    if not cap.get("detected"):
-        print(f"🟢 Капча на вкладке `{session_id}` отсутствует или успешно пройдена (`{res.get('url')}`)!")
-        return 0
-    vnc = res.get("vnc") or {}
-    msg = (
-        f"🧩 **[CAPTCHA DETECTED | `{session_id}`]**\n"
-        f"• **Тип**: `{cap.get('kind')}` — {cap.get('detail')}\n"
-        f"• **URL**: `{res.get('url')}`"
-    )
-    if vnc.get("vnc_password"):
-        msg += f"\n• **noVNC OTP (10 мин)**: `{vnc['vnc_password']}`\n• `ssh -L 18797:127.0.0.1:18797 operator@100.64.0.10`"
-    if res.get("screenshot_name"):
-        _download_and_send_shot(res["screenshot_name"], msg)
-    print(msg)
-    return 0
+    from browser_auth_ops import run_captcha
+
+    return run_captcha(session_id, auto_vnc=auto_vnc, rpc_fn=_rpc, send_shot_fn=_download_and_send_shot)
 
 
 def cmd_stats() -> int:
-    rows = []
-    if SENT_LOG_JSON.is_file():
-        try:
-            rows = json.loads(SENT_LOG_JSON.read_text(encoding="utf-8"))
-        except Exception:
-            rows = []
-    verified = [r for r in rows if isinstance(r, dict) and r.get("verified") is True]
-    legacy_unverified = [r for r in rows if isinstance(r, dict) and r.get("channel") == "aegis-browser-ats" and r.get("verified") is not True]
-    email_or_pkg = [r for r in rows if isinstance(r, dict) and r.get("channel") != "aegis-browser-ats"]
-    pending = _pending_apps(_load_token_vault())
-    print("📊 **[HONEST APPLICATION PROOF AUDIT]**")
-    print(f"• ✅ **VERIFIED_SENT (подтверждено сервером + пруф + ATS-CV)**: `{len(verified)}`")
-    print(f"• ⏳ **PENDING_STAGED (ждут подтверждения / VNC)**: `{len(pending)}`")
-    print(f"• ⚠️ **LEGACY_UNVERIFIED (старые записи до фикса верификации)**: `{len(legacy_unverified)}`")
-    print(f"• ✉️ **Email / Packaged (не браузерные)**: `{len(email_or_pkg)}`")
-    if verified:
-        print("\n✅ **Последние верифицированные отправки:**")
-        for r in verified[-5:]:
-            print(f"  - `{r.get('sent_at')}` | **{r.get('role')}** @ `{r.get('company')}` | ATS=`{r.get('ats_score_pct', '?')}%` | proofs=`{r.get('proof_signals')}`")
-    return 0
+    from browser_auth_ops import run_stats
+
+    return run_stats(sent_log_json=SENT_LOG_JSON, pending_list=_pending_apps(_load_token_vault()))
 
 
 def cmd_cancel(app_id: str) -> int:
@@ -952,23 +844,9 @@ def cmd_cancel(app_id: str) -> int:
 
 
 def cmd_vnc(mode: str) -> int:
-    enable = mode.lower() not in ("off", "0", "false", "stop")
-    code, res = _rpc("POST", "/v1/vnc", {"enable": enable, "ttl_seconds": 600})
-    if code != 200:
-        print(f"❌ Ошибка управления noVNC (`HTTP {code}`): `{res}`")
-        return 1
-    if enable:
-        print(
-            "🖥️ **[AEGIS-BROWSER noVNC ВКЛЮЧЁН НА 10 МИНУТ (OTP PROTECTED)]**\n"
-            f"• **Одноразовый пароль VNC**: `{res.get('vnc_password', '')}`\n"
-            "• Привязан строго к `127.0.0.1:18797` на Fedora 44.\n"
-            "• Проброс с телефона/ноутбука по Tailscale SSH:\n"
-            "  `ssh -L 18797:127.0.0.1:18797 operator@100.64.0.10`\n"
-            "• Открыть в браузере: `http://127.0.0.1:18797/vnc.html?autoconnect=true`"
-        )
-    else:
-        print("🔒 **noVNC выключен.**")
-    return 0
+    from browser_auth_ops import run_vnc
+
+    return run_vnc(mode, rpc_fn=_rpc)
 
 
 def main() -> int:

@@ -159,13 +159,33 @@ def cmd_write(ws_id: str, rel_path: str, src: str) -> int:
     return 0
 
 
-def cmd_read(ws_id: str, rel_path: str) -> int:
-    code, res = worker_rpc("POST", "/v1/read_file", {"workspace_id": ws_id, "path": rel_path}, timeout=30)
-    if code != 200:
-        print(f"❌ Read failed: `{res}`")
+def cmd_read(ws_id: str, rel_paths: str | list[str]) -> int:
+    paths = [rel_paths] if isinstance(rel_paths, str) else list(rel_paths)
+    chunks: list[str] = []
+    any_err = False
+    for rp in paths[:10]:
+        code, res = worker_rpc("POST", "/v1/read_file", {"workspace_id": ws_id, "path": rp}, timeout=30)
+        if code != 200:
+            chunks.append(f"=== ERROR READING {rp}: {res} ===")
+            any_err = True
+        else:
+            hdr = f"=== FILE: {rp} ===\n" if len(paths) > 1 else ""
+            chunks.append(f"{hdr}{res.get('content', '')}")
+    if any_err and len(paths) == 1:
+        print(f"❌ Read failed: `{chunks[0]}`")
         return 1
-    print(_wrap_untrusted_worker_output(ws_id, "file", str(res.get("content", ""))))
-    return 0
+    print(_wrap_untrusted_worker_output(ws_id, "file", "\n\n".join(chunks)))
+    return 0 if not any_err else 1
+
+
+def cmd_grep(ws_id: str, patterns: list[str]) -> int:
+    import shlex
+
+    sub_cmds = [
+        f"echo '=== GREP: {shlex.quote(p)} ===' && (git grep -n -I -- {shlex.quote(p)} | head -n 35 || true)"
+        for p in patterns[:8]
+    ]
+    return cmd_exec(ws_id, " ; ".join(sub_cmds), timeout_s=45)
 
 
 def cmd_diff(ws_id: str, export_path: str = "") -> int:
@@ -228,7 +248,10 @@ def main() -> int:
         return cmd_write(rest[0], rest[1], rest[2])
 
     if sub == "read" and len(rest) >= 2:
-        return cmd_read(rest[0], rest[1])
+        return cmd_read(rest[0], rest[1:])
+
+    if sub in ("grep", "search") and len(rest) >= 2:
+        return cmd_grep(rest[0], rest[1:])
 
     if sub == "diff" and rest:
         exp = rest[2] if len(rest) >= 3 and rest[1] == "--export" else ""
@@ -242,6 +265,8 @@ def main() -> int:
         "• `/worker status` — статус контейнера `bounty-builder-sandbox` (Fedora 44) и версии компиляторов\n"
         "• `/worker list` — список склонированных воркспейсов в `/work/repos`\n"
         "• `/worker clone <https://github.com/org/repo.git> [ws_id]` — безопасный shallow-клон + аудит `build.rs`/`setup.py`\n"
+        "• `/worker read <ws_id> <file1> [file2 ...]` — прочитать сразу до 10 файлов за 1 вызов\n"
+        "• `/worker grep <ws_id> <pat1> [pat2 ...]` — пакетный `git grep -n` сразу по нескольким паттернам\n"
         "• `/worker exec <ws_id> \"<команда>\"` — выполнить сборку/тесты (`cargo test`, `pytest`, `go test ./...`, `clang++`)\n"
         "• `/worker diff <ws_id>` — получить чистый `git diff` из воркспейса\n"
         "• `/worker clean <ws_id|--all>` — очистить песочницу воркера"

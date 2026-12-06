@@ -133,6 +133,46 @@ AUDIT_RULES: tuple[tuple[str, str, str, str, tuple[str, ...], re.Pattern[str], s
         "Server-side HTTP request directly consuming request/body parameter — potential SSRF to cloud metadata or internal services.",
         "Validate scheme (`https`), resolve DNS, and block RFC1918/loopback/link-local (`169.254.169.254`) before connecting.",
     ),
+    (
+        "SOL_UNCHECKED_ERC20_TRANSFER",
+        "HIGH",
+        "CWE-252",
+        "T1565",
+        (".sol",),
+        re.compile(r"^\s*(?!require\b|assert\b|if\b|bool\b|return\b)(?!.*\bpayable\s*\()[A-Za-z0-9_.\[\]()]+?\.\btransfer(?:From)?\s*\("),
+        "Unchecked ERC-20 `transfer`/`transferFrom` return value — tokens like USDT return `false` without reverting on failure.",
+        "Use OpenZeppelin `SafeERC20` (`safeTransfer` / `safeTransferFrom`) for all ERC-20 token movements.",
+    ),
+    (
+        "SOL_SIGNATURE_ECRECOVER_RAW",
+        "HIGH",
+        "CWE-347",
+        "T1550",
+        (".sol",),
+        re.compile(r"\becrecover\s*\("),
+        "Direct `ecrecover` precompile call — returns `address(0)` on invalid signatures and permits high-`s` signature malleability.",
+        "Use OpenZeppelin `ECDSA.recover` (enforces `s`-bound and reverts on `address(0)`) with EIP-712 `chainid` + `nonce`.",
+    ),
+    (
+        "CI_GH_ACTIONS_EXPR_INJECTION",
+        "CRITICAL",
+        "CWE-94",
+        "T1195.002",
+        (".yml", ".yaml"),
+        re.compile(r"\$\{\{\s*github\.event\.(?:issue|pull_request|comment|review|commits|head_ref|discussion)\.[A-Za-z0-9_.\[\]]+\s*\}\}"),
+        "Untrusted GitHub event field interpolated directly inside workflow YAML — shell/script injection (`PwnRequest`) if inside a `run:` step.",
+        "Pass untrusted `github.event.*` values via `env:` variables instead of inline `${{ ... }}` interpolation inside `run:` scripts.",
+    ),
+    (
+        "GO_TLS_INSECURE_SKIP_VERIFY",
+        "HIGH",
+        "CWE-295",
+        "T1557",
+        (".go",),
+        re.compile(r"\bInsecureSkipVerify\s*:\s*true\b"),
+        "TLS certificate verification disabled (`InsecureSkipVerify: true`) — exposes client connections to MITM interception.",
+        "Verify server certificates against a pinned `RootCAs` `x509.CertPool` and enforce `MinVersion: tls.VersionTLS12`.",
+    ),
 )
 
 _SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
@@ -142,7 +182,7 @@ def _is_comment_line(line: str, ext: str) -> bool:
     s = line.strip()
     if not s:
         return True
-    if ext == ".py" and s.startswith("#"):
+    if ext in (".py", ".yml", ".yaml") and s.startswith("#"):
         return True
     if ext in (".sol", ".rs", ".c", ".cpp", ".cc", ".h", ".go", ".ts", ".js") and s.startswith(("//", "/*", "*")):
         return True
@@ -161,7 +201,10 @@ def scan_target(target_path: str | Path, max_findings: int = 30) -> dict[str, An
     file_iter = [root] if root.is_file() else []
     if root.is_dir():
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in SKIP_DIRS and (not d.startswith(".") or d == ".github")
+            ]
             for fn in filenames:
                 file_iter.append(Path(dirpath) / fn)
 
@@ -172,7 +215,7 @@ def scan_target(target_path: str | Path, max_findings: int = 30) -> dict[str, An
             continue
         rel_str = str(fpath.relative_to(root)) if root.is_dir() else fpath.name
         low_rel = rel_str.lower()
-        if any(tok in low_rel for tok in (".t.sol", ".test.", "_test.", "spec.", "benchmark", "example")):
+        if any(tok in low_rel for tok in (".t.sol", ".test.", "_test.", "spec.", "benchmark", "example", "issue_template")):
             continue
         try:
             if fpath.stat().st_size > 1_500_000:
@@ -196,6 +239,11 @@ def scan_target(target_path: str | Path, max_findings: int = 30) -> dict[str, An
                     if rule_id == "SOL_REENTRANCY_CALL_VALUE":
                         ctx_win = "\n".join(lines[max(0, line_no - 25) : line_no]).lower()
                         if "nonreentrant" in ctx_win:
+                            continue
+                    # For GitHub Actions YAML, ignore harmless `env:` mappings (`FOO: ${{ github.event... }}`)
+                    if rule_id == "CI_GH_ACTIONS_EXPR_INJECTION":
+                        stripped_yaml = raw_line.strip()
+                        if re.match(r"^[A-Z0-9_]+\s*:\s*['\"]?\$\{\{", stripped_yaml):
                             continue
                     findings.append({
                         "rule_id": rule_id,

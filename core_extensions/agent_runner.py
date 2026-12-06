@@ -90,9 +90,17 @@ _PAID_MODEL_MARKERS = ("hydrogen", "neon", "carbon", "pro", "claude", "gpt-4", "
 _CHEAP_MODEL_MARKERS = ("flash-lite", "3.5-flash", "3.6-flash", "-mini", "_mini", "haiku")
 
 
-def evaluate_turn_cost_guard(model: str | None, usage: Any) -> tuple[bool, str]:
+def evaluate_turn_cost_guard(
+    model: str | None,
+    usage: Any,
+    *,
+    billing_tier: str = "paid",
+) -> tuple[bool, str]:
     """
-    Prevent runaway multi-iteration paid-model token burn within a single turn.
+    Prevent runaway multi-iteration token/EUR burn within a single turn.
+    - On `paid` tier: enforces strict 450k input token / €0.60 ceiling on flagship models
+      (`hydrogen`, `neon`, `carbon`, `pro`, `claude`, `opus`, `sonnet`) and 1.5M on cheap models.
+    - On `free` tier: €0.00 is billed; enforces only a generous 2.2M input-token runaway-loop guard.
     Returns (tripped, human_reason).
     """
     if usage is None:
@@ -101,6 +109,16 @@ def evaluate_turn_cost_guard(model: str | None, usage: Any) -> tuple[bool, str]:
     outp = int(getattr(usage, "output_tokens", 0) or 0)
     cached = int(getattr(usage, "cache_read_tokens", 0) or 0)
     m_low = str(model or "").lower()
+    tier_low = str(billing_tier or "paid").strip().lower()
+
+    if tier_low == "free":
+        max_free_inp = int(os.environ.get("NANOBOT_MAX_FREE_TURN_INPUT_TOKENS", "2200000"))
+        if inp >= max_free_inp:
+            return True, (
+                f"Достигнут страховочный лимит итераций Free-Tier за один ход на `{model}`: "
+                f"`{inp:,}` input / `{outp:,}` output (`€0.000` на бесплатном ключе, cap=`{max_free_inp:,}`)."
+            )
+        return False, ""
 
     is_cheap = any(k in m_low for k in _CHEAP_MODEL_MARKERS)
     is_paid_heavy = (not is_cheap) and any(k in m_low for k in _PAID_MODEL_MARKERS)
@@ -534,7 +552,20 @@ class AgentRunner:
                 context.streamed_reasoning = True
 
             if response.should_execute_tools:
-                guard_hit, guard_msg = evaluate_turn_cost_guard(spec.runtime.model, usage)
+                effective_model = (
+                    getattr(spec.runtime.provider, "last_used_model", None) or spec.runtime.model
+                )
+                cur_tier = "paid"
+                try:
+                    from nanobot.providers.key_tier import get_active_tier
+                    cur_tier = get_active_tier()
+                except Exception:
+                    cur_tier = "paid"
+                guard_hit, guard_msg = evaluate_turn_cost_guard(
+                    effective_model,
+                    usage,
+                    billing_tier=cur_tier,
+                )
                 if guard_hit:
                     logger.warning("Cost guard tripped on session {}: {}", spec.session_key, guard_msg)
                     final_content = (

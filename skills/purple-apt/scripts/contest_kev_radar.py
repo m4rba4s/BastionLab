@@ -89,27 +89,32 @@ def fetch_live_audit_contests(limit: int = 10) -> list[dict[str, Any]]:
                 "repo_url": str(it.get("template_repo_name") or ""),
                 "url": f"https://audits.sherlock.xyz/contests/{cid}",
             })
-            if len(contests) >= limit:
-                break
     except Exception:
         pass
 
-    # 2. Fresh Code4rena & Sherlock-Audit GitHub contest repos (created in last 75 days)
-    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=75)
-    for org, platform in (("code-423n4", "Code4rena"), ("sherlock-audit", "Sherlock-GH")):
+    # 2. Fresh Code4rena, Sherlock-Audit & Cyfrin GitHub contest repos (active in last 180 days)
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=180)
+    for org, platform in (("code-423n4", "Code4rena"), ("sherlock-audit", "Sherlock-GH"), ("Cyfrin", "Cyfrin")):
         try:
             repos = _http_json(
-                f"https://api.github.com/orgs/{org}/repos?sort=created&direction=desc&per_page=8",
+                f"https://api.github.com/orgs/{org}/repos?sort=pushed&direction=desc&per_page=8",
                 gh_auth=True,
                 timeout=9,
             )
             for r in repos if isinstance(repos, list) else []:
                 name = str(r.get("name") or "")
-                if not name or name.startswith(".") or name.endswith("-judging") or "findings" in name:
+                low_n = name.lower()
+                if (
+                    not name
+                    or name.startswith(".")
+                    or low_n.endswith(("-judging", "-findings"))
+                    or "findings" in low_n
+                    or low_n in ("docs", "audits", "updraft", "foundry-full-course-cu")
+                ):
                     continue
-                created_s = str(r.get("created_at") or "")
+                pushed_s = str(r.get("pushed_at") or r.get("created_at") or "")
                 try:
-                    cdt = dt.datetime.fromisoformat(created_s.replace("Z", "+00:00"))
+                    cdt = dt.datetime.fromisoformat(pushed_s.replace("Z", "+00:00"))
                     if cdt < cutoff:
                         continue
                 except Exception:
@@ -118,14 +123,14 @@ def fetch_live_audit_contests(limit: int = 10) -> list[dict[str, Any]]:
                     "platform": platform,
                     "title": name,
                     "prize_usd": 0,
-                    "state": f"📦 FRESH REPO ({created_s[:10]})",
+                    "state": f"📦 FRESH REPO ({pushed_s[:10]})",
                     "repo_url": str(r.get("clone_url") or ""),
                     "url": str(r.get("html_url") or ""),
                 })
         except Exception:
             continue
 
-    # Deduplicate and sort active/highest-pool first
+    # Deduplicate and sort: ACTIVE/UPCOMING timed contests first, then highest USDC pool, then fresh repos
     dedup: list[dict[str, Any]] = []
     seen: set[str] = set()
     for c in contests:
@@ -133,7 +138,13 @@ def fetch_live_audit_contests(limit: int = 10) -> list[dict[str, Any]]:
         if key not in seen:
             seen.add(key)
             dedup.append(c)
-    dedup.sort(key=lambda x: ("ACTIVE" in x["state"] or "UPCOMING" in x["state"], x["prize_usd"]), reverse=True)
+
+    def _rank_key(x: dict[str, Any]) -> tuple[int, int, int]:
+        st = x["state"]
+        tier = 2 if ("ACTIVE" in st or "UPCOMING" in st) else (1 if x["prize_usd"] > 0 else 0)
+        return (tier, int(x["prize_usd"]), 1 if "FRESH REPO" in st else 0)
+
+    dedup.sort(key=_rank_key, reverse=True)
     top = dedup[:limit]
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)

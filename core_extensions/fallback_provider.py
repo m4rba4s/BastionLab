@@ -203,6 +203,7 @@ class FallbackProvider(LLMProvider):
         self._has_fallbacks = bool(fallback_presets)
         self._primary_failures = 0
         self._primary_tripped_at: float | None = None
+        self.last_used_model: str | None = None
 
     @property
     def generation(self) -> GenerationSettings:
@@ -540,6 +541,7 @@ class FallbackProvider(LLMProvider):
             if self._is_usable_response(response):
                 self._primary_failures = 0
                 self._primary_tripped_at = None
+                self.last_used_model = primary_model
                 return response
             primary_response = response
             if response.finish_reason != "error":
@@ -723,10 +725,7 @@ class FallbackProvider(LLMProvider):
                 )
 
             if self._is_usable_response(fallback_response):
-                # Do not publish a model switch merely because a fallback was
-                # attempted.  A fallback can fail just like the primary, and
-                # the WebUI would otherwise show a misleading success signal.
-                # Publish only after this response is known to be usable.
+                self.last_used_model = fallback_model
                 await self._notify_fallback_model(fallback_model)
                 logger.info(
                     "Fallback '{}' succeeded after primary '{}' failed",

@@ -92,6 +92,24 @@ def _record_tg_mirror(source: str, text: str) -> None:
 
 
 def _send_tg_text(text: str) -> bool:
+    try:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        from send_tg_file import send_telegram_text
+
+        res = send_telegram_text(
+            text[:3950],
+            buttons=[
+                [("🚀 Автопилот дохода", "/bounty autopilot"), ("🟣 Контесты USDC", "/purple contests")],
+                [("🎯 Охота SK/CZ/PT", "/browse hunt --regions sk,cz,pt,eu --limit 12"), ("🚨 CISA KEV", "/purple kev")],
+            ],
+            mirror_source="executive_pulse",
+        )
+        if res.get("ok"):
+            return True
+    except Exception:
+        pass
+
     tg_tok = _read_env_key("TELEGRAM_BOT_TOKEN")
     chat_id = _resolve_tg_chat_id()
     if not tg_tok or not chat_id:
@@ -220,9 +238,23 @@ def collect_snapshot(*, now_ts: float | None = None, probe_ipc: bool = True) -> 
     staged_dir = WORKSPACE / "income" / "bounty_staged"
     staged_patches = len(list(staged_dir.glob("*.patch"))) if staged_dir.is_dir() else 0
 
-    # ATS pipeline
+    # Purple-APT Contests & KEV + L2 Wallet
+    p_contests = _read_json(WORKSPACE / "income" / "purple_intel" / "live_contests.json", [])
+    p_contests_list = [c for c in p_contests if isinstance(c, dict)] if isinstance(p_contests, list) else []
+    p_pool_usdc = sum(int(c.get("prize_usd") or 0) for c in p_contests_list)
+    p_kevs = _read_json(WORKSPACE / "income" / "purple_intel" / "latest_kev.json", [])
+    p_kev_cnt = len(p_kevs) if isinstance(p_kevs, list) else 0
+
+    payout_state = _read_json(WORKSPACE / "memory" / "payout_tracker_state.json", {})
+    evm_state = payout_state.get("evm") if isinstance(payout_state, dict) else {}
+
+    # ATS pipeline (Honest VERIFIED_SENT + Regional SK/CZ/PT/EU radar)
     sent_apps = _read_json(WORKSPACE / "income" / "sent_applications.json", [])
-    sent_total = len(sent_apps) if isinstance(sent_apps, list) else 0
+    sent_list = [a for a in sent_apps if isinstance(a, dict)] if isinstance(sent_apps, list) else []
+    sent_total = len(sent_list)
+    verified_sent = sum(1 for a in sent_list if a.get("verified") is True)
+    reg_jobs = _read_json(WORKSPACE / "income" / "live_ats_jobs.json", [])
+    reg_jobs_cnt = len(reg_jobs) if isinstance(reg_jobs, list) else 0
     bt_raw = _read_json(WORKSPACE / "memory" / "browser_staged_tokens.json", {})
     ats_pending = 0
     if isinstance(bt_raw, dict):
@@ -255,9 +287,17 @@ def collect_snapshot(*, now_ts: float | None = None, probe_ipc: bool = True) -> 
             "code_radar_count": code_cnt,
             "staged_patches": staged_patches,
         },
+        "purple": {
+            "contests_count": len(p_contests_list),
+            "contests_pool_usdc": p_pool_usdc,
+            "kev_count": p_kev_cnt,
+        },
+        "l2_wallet": evm_state if isinstance(evm_state, dict) else {},
         "ats": {
             "sent_total": sent_total,
+            "verified_sent": verified_sent,
             "pending_approval": ats_pending,
+            "regional_radar": reg_jobs_cnt,
         },
     }
 
@@ -272,6 +312,8 @@ def build_pulse_report(snap: dict[str, Any]) -> str:
     q = snap.get("quota") or {}
     prs = snap.get("prs") or {}
     bnt = snap.get("bounties") or {}
+    pur = snap.get("purple") or {}
+    l2 = snap.get("l2_wallet") or {}
     ats = snap.get("ats") or {}
 
     br_s = f"🟢 {br.get('rss_mb', '?')}MB" if br.get("online") else "⚪ offline/host"
@@ -298,8 +340,14 @@ def build_pulse_report(snap: dict[str, Any]) -> str:
         "🔑 **Квота & Автопилоты:**",
         f"• Tier: `{tier_badge}` | Инциденты 24ч: `{q.get('incidents_24h', 0)}`",
         f"• PR Auto-Triage: {pr_auto} | ATS Auto: {ats_auto}",
-        "",
     ]
+    if isinstance(l2, dict) and l2:
+        arb = l2.get("Arbitrum") or {}
+        base = l2.get("Base") or {}
+        lines.append(
+            f"• L2 Кошелёк: Arb `{arb.get('usdt', 0)} USDT / {arb.get('usdc', 0)} USDC` | Base `{base.get('usdc', 0)} USDC`"
+        )
+    lines.append("")
 
     open_list = prs.get("open") or []
     lines.append(f"🔀 **Открытые PR (`{len(open_list)}`) | В триаже: `{prs.get('pending_triage', 0)}`:**")
@@ -329,10 +377,17 @@ def build_pulse_report(snap: dict[str, Any]) -> str:
     else:
         lines.append("• Запусти `/bounty expensify` для обновления улова.")
 
+    if pur:
+        lines.append(
+            f"🟣 **Purple-APT:** контестов `{pur.get('contests_count', 0)}` (`${int(pur.get('contests_pool_usdc') or 0):,} USDC`) | CISA KEV: `{pur.get('kev_count', 0)}`"
+        )
+
+    ver_txt = f" (verified=`{ats['verified_sent']}`)" if "verified_sent" in ats else ""
+    reg_txt = f" | SK/CZ/PT/EU радар: `{ats['regional_radar']}`" if "regional_radar" in ats else ""
     lines.extend([
         "",
-        f"💼 **ATS-отклики:** отправлено `{ats.get('sent_total', 0)}` | ждут «подтверждаю»: `{ats.get('pending_approval', 0)}`",
-        "💡 Команды: `/bounty expensify` | `/bounty expensify brief <num>` | `/bounty inbox`",
+        f"💼 **ATS-отклики:** лог `{ats.get('sent_total', 0)}`{ver_txt} | ждут подтверждения: `{ats.get('pending_approval', 0)}`{reg_txt}",
+        "💡 Команды: `/bounty autopilot` | `/purple contests` | `/browse stats` | `/bounty inbox`",
     ])
     return "\n".join(lines)
 

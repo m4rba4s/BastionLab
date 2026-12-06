@@ -298,13 +298,31 @@ def test_purple_apt_triad() -> None:
         td_p = Path(td)
         (td_p / "Vault.sol").write_text(
             "contract V {\n"
-            "  function bad(uint a) external { msg.sender.call{value: a}(\"\"); }\n"
+            "  function bad(uint a, bytes32 h, uint8 v, bytes32 r, bytes32 s) external {\n"
+            "    msg.sender.call{value: a}(\"\");\n"
+            "    usdt.transfer(msg.sender, a);\n"
+            "    require(usdt.transfer(msg.sender, a));\n"
+            "    payable(msg.sender).transfer(a);\n"
+            "    address sg = ecrecover(h, v, r, s);\n"
+            "  }\n"
             "  function ok(uint a) external nonReentrant { msg.sender.call{value: a}(\"\"); }\n"
             "}\n",
             encoding="utf-8",
         )
         (td_p / "Vault.t.sol").write_text(
             "contract T { function t() external { msg.sender.call{value: 1}(\"\"); } }\n",
+            encoding="utf-8",
+        )
+        wf_dir = td_p / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        (wf_dir / "ci.yml").write_text(
+            "jobs:\n  build:\n    steps:\n"
+            "      - env:\n          PR_TITLE: ${{ github.event.pull_request.title }}\n"
+            "        run: echo \"${{ github.event.issue.title }}\"\n",
+            encoding="utf-8",
+        )
+        (td_p / "net.go").write_text(
+            "package p\nvar c = &tls.Config{InsecureSkipVerify: true}\n",
             encoding="utf-8",
         )
         (td_p / "app.py").write_text(
@@ -316,15 +334,25 @@ def test_purple_apt_triad() -> None:
         )
         rep = aud.scan_target(td_p)
         rules = [f["rule_id"] for f in rep["findings"]]
-        assert rep["files_scanned"] == 2
+        assert rep["files_scanned"] == 4
         assert rules.count("SOL_REENTRANCY_CALL_VALUE") == 1
+        assert rules.count("SOL_UNCHECKED_ERC20_TRANSFER") == 1
+        assert rules.count("SOL_SIGNATURE_ECRECOVER_RAW") == 1
+        assert rules.count("CI_GH_ACTIONS_EXPR_INJECTION") == 1
+        assert rules.count("GO_TLS_INSECURE_SKIP_VERIFY") == 1
         assert rules.count("APP_UNSAFE_DESERIALIZE") == 1
 
         orig_packs = dfg.PACKS_ROOT
         try:
             dfg.PACKS_ROOT = td_p / "packs"
             pk = dfg.forge_detection_pack("CVE-2026-0001 memfd", persist=True)
-            assert pk["mitre_id"] == "T1620"
+            assert pk["mitre_id"] == "T1620" and "CommandLine|contains:" in pk["sigma_yaml"]
+            pk_ssrf = dfg.forge_detection_pack("CVE-2026-139934", detail="ssrf 169.254", persist=False)
+            assert "c-uri|contains:" in pk_ssrf["sigma_yaml"] and "'*169.254" not in pk_ssrf["sigma_yaml"]
+            pk_sc = dfg.forge_detection_pack("gh workflow", detail="pull_request_target cwe-94", persist=False)
+            assert pk_sc["mitre_id"] == "T1195.002"
+            pk_pe = dfg.forge_detection_pack("CVE-2026-80325", detail="cwe-732 permission", persist=False)
+            assert pk_pe["mitre_id"] == "T1068"
             pdir = Path(pk["pack_dir"])
             assert pdir.is_dir() and (pdir.stat().st_mode & 0o777) == 0o700
             assert (pdir / "sigma_rule.yml").is_file() and (pdir / "ebpf_sensor.bt").is_file()

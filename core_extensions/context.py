@@ -173,14 +173,15 @@ class ContextBuilder:
             "# Live Operational Ground Truth (Auto-Synced from Disk — Authoritative Over Compaction Summary)"
         ]
 
-        # 1. Isolated Fedora 44 Builder Container Contract
+        # 1. Isolated Fedora 44 Builder Container Contract + Batch Anti-TPM-Stall Law
         if (ws / ".worker_token").is_file():
             lines.append(
                 "- **Isolated Builder Sandbox (`bounty-builder-sandbox`)**: ACTIVE at `http://bounty-worker:18798` "
                 "(Fedora 44, `uid=1000`, 6 GB RAM, 600 GB disk, Rust/Clang/GCC/Go/Node/Pytest, nftables egress-locked). "
-                "**RULE**: ALWAYS clone/build/test bounty repos (especially heavy >100 MB repos) inside `bounty-builder-sandbox` "
-                "via `skills/bounty-worker/scripts/worker_ctl.py` (`/worker`) or `/bounty stage` (Worker-First). "
-                "NEVER reject heavy repos due to `/tmp` 100 MB cap!"
+                "**RULE**: ALWAYS clone/build/test bounty repos inside `bounty-builder-sandbox` via `worker_ctl.py` (`/worker`). "
+                "**⚡ BATCH EXEC LAW**: NEVER waste 8–20 separate iterations on single-line `git grep`/`read` calls! "
+                "Use `worker_ctl.py grep <ws> pat1 pat2 pat3` and `worker_ctl.py read <ws> file1 file2 file3` (or compound `&&` commands) "
+                "to gather all context in 1–2 calls before writing code and running tests!"
             )
 
         # 2. Immutable Submitted / Closed Bounties Ledger
@@ -223,7 +224,7 @@ class ContextBuilder:
                     f"`${rec.get('usd', '?')}`, worker=`{w_id}`)"
                 )
 
-        # 3. Fresh Unclaimed Radar Leads (so isolated cron sweeps remain visible in DM)
+        # 3. Fresh Unclaimed Radar Leads + Purple-APT USDC Audit Contests & CISA KEV
         live_bounties = income_dir / "live_code_bounties.json"
         if live_bounties.is_file():
             try:
@@ -240,18 +241,53 @@ class ContextBuilder:
             except Exception:
                 pass
 
-        # 4. Sent ATS Applications Count
+        purple_contests = income_dir / "purple_intel" / "live_contests.json"
+        if purple_contests.is_file():
+            try:
+                p_items = [c for c in _json.loads(purple_contests.read_text(encoding="utf-8")) if isinstance(c, dict)]
+                if p_items:
+                    c_str = ", ".join(
+                        f"`{c.get('title', '?')[:32]}` (${int(c.get('prize_usd') or 0):,} USDC)"
+                        for c in p_items[:3]
+                    )
+                    lines.append(f"- **Live Web3/Systems Audit Contests (`/purple contests`)**: {c_str}")
+            except Exception:
+                pass
+
+        # 4. Honest ATS Pipeline (VERIFIED_SENT vs PENDING_STAGED + SK/CZ/PT/EU Radar) & L2 Wallet
         sent_ats = income_dir / "sent_applications.json"
         if sent_ats.is_file():
             try:
-                apps = _json.loads(sent_ats.read_text(encoding="utf-8"))
-                if isinstance(apps, list) and apps:
-                    recent = ", ".join(
-                        str(a.get("company") or a.get("role") or "?")[:32]
-                        for a in apps[-3:]
-                        if isinstance(a, dict)
+                apps = [a for a in _json.loads(sent_ats.read_text(encoding="utf-8")) if isinstance(a, dict)]
+                verified_cnt = sum(1 for a in apps if a.get("verified") is True)
+                staged_toks = ws / "memory" / "browser_staged_tokens.json"
+                pending_cnt = 0
+                if staged_toks.is_file():
+                    raw_bt = _json.loads(staged_toks.read_text(encoding="utf-8"))
+                    if isinstance(raw_bt, dict):
+                        pending_cnt = sum(1 for v in raw_bt.values() if isinstance(v, dict) and not v.get("submitted"))
+                reg_jobs_p = income_dir / "live_ats_jobs.json"
+                reg_jobs_cnt = len(_json.loads(reg_jobs_p.read_text(encoding="utf-8"))) if reg_jobs_p.is_file() else 0
+                lines.append(
+                    f"- **Career & ATS Pipeline (SK/CZ/PT/EU)**: `VERIFIED_SENT={verified_cnt}` | "
+                    f"`PENDING_STAGED={pending_cnt}` | `HISTORICAL_LOG={len(apps)}` | `FRESH_RADAR={reg_jobs_cnt}`"
+                )
+            except Exception:
+                pass
+
+        payout_p = ws / "memory" / "payout_tracker_state.json"
+        if payout_p.is_file():
+            try:
+                pdata = _json.loads(payout_p.read_text(encoding="utf-8"))
+                evm = pdata.get("evm") if isinstance(pdata, dict) else {}
+                if isinstance(evm, dict) and evm:
+                    arb = evm.get("Arbitrum") or {}
+                    base = evm.get("Base") or {}
+                    lines.append(
+                        f"- **Watch-Only EVM L2 Ledger (`payout_tracker.py`)**: "
+                        f"Arbitrum=`{arb.get('usdt', 0)} USDT / {arb.get('usdc', 0)} USDC / {arb.get('eth', 0)} ETH` | "
+                        f"Base=`{base.get('usdc', 0)} USDC / {base.get('eth', 0)} ETH`"
                     )
-                    lines.append(f"- **Submitted ATS Job Applications**: `{len(apps)}` total (latest: {recent})")
             except Exception:
                 pass
 

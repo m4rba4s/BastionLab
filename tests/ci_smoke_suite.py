@@ -361,8 +361,10 @@ def test_purple_apt_triad() -> None:
 
 
 def test_smart_gh_bounty_engine() -> None:
-    ghs = load_module("gh_smart_bounty", ROOT / "skills" / "night-bounty" / "scripts" / "gh_smart_bounty.py")
-    cis = load_module("gh_ci_scout", ROOT / "skills" / "night-bounty" / "scripts" / "gh_ci_scout.py")
+    import tempfile as _tf
+    sys.path.insert(0, str(ROOT / "skills" / "night-bounty" / "scripts"))
+    ghs = _load("ci_gh_smart_bounty", "skills/night-bounty/scripts/gh_smart_bounty.py")
+    cis = _load("ci_gh_ci_scout", "skills/night-bounty/scripts/gh_ci_scout.py")
 
     # 1. OpSec & Reputation gate on outgoing public GitHub comments
     ok1, why1 = ghs._validate_public_comment_safety("Here is my debug token ghp_MOCKTESTTOKEN123456789")
@@ -404,7 +406,7 @@ def test_smart_gh_bounty_engine() -> None:
     )
     assert "ReportActionItem.tsx" in hints and "src/libs/ReportUtils.ts" in hints
 
-    with tempfile.TemporaryDirectory() as td:
+    with _tf.TemporaryDirectory() as td:
         def _mock_gh(method: str, path: str, **kw):
             if "/pulls/7" in path:
                 return 200, {"head": {"sha": "deadbeef12345678"}}, {}

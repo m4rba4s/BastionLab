@@ -310,9 +310,17 @@ BUILTIN_COMMAND_SPECS: tuple[BuiltinCommandSpec, ...] = (
     BuiltinCommandSpec(
         "/bounty",
         "Night Harvester: Dual Code & OSS Bug-Bounty Engine (Zero-Token)",
-        "Control 24/7 paid GitHub/Algora code bounties & OSS security sink scanner (`/bounty [status|code [lang]|stage <id|url>|package <id>|approve <id>|cancel <id>|bug [repo]|sweep]`).",
+        "Control 24/7 paid GitHub/Algora code bounties & OSS security sink scanner (`/bounty [status|inbox|study|claim|ci|code|stage|package|approve|cancel|sweep]`).",
         "trophy",
-        "[status|code|stage|package|approve|cancel|bug|sweep]",
+        "[status|inbox|study|claim|ci|code|stage|package|approve]",
+        accepts_args=True,
+    ),
+    BuiltinCommandSpec(
+        "/gh",
+        "Smart GitHub Real-Time Inbox, Deep Study, Claim & CI Error Engine (Zero-Token)",
+        "Real-time GitHub `/notifications`, deep issue & repo-tree study, first-mover claim & exact CI compiler/test error logs (`/gh [inbox|study <ref>|claim <ref>|ci <pr>|reply <ref>]`).",
+        "git-branch",
+        "[inbox|study|claim|ci|reply]",
         accepts_args=True,
     ),
     BuiltinCommandSpec(
@@ -3285,6 +3293,31 @@ def register_builtin_commands(router: CommandRouter) -> None:
         ctx.args = ("kev " + ctx.args.strip()).strip()
         return await cmd_purple(ctx)
 
+    async def cmd_gh(ctx: CommandContext) -> OutboundMessage:
+        """Zero-token Smart Git & Code-Bounty Intelligence + Real-Time GitHub Inbox (`/gh`)."""
+        import shlex
+        workspace = ctx.loop.workspace
+        gh_script = workspace / "skills" / "night-bounty" / "scripts" / "gh_smart_bounty.py"
+        raw = ctx.args.strip()
+        try:
+            argv = shlex.split(raw) if raw else ["inbox"]
+            proc = await asyncio.create_subprocess_exec(
+                "python3",
+                str(gh_script),
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+            content = out.decode("utf-8", errors="replace").strip() or "✅ Выполнено."
+        except Exception as e:
+            content = f"⚠️ Ошибка Smart GitHub Engine (/gh): {e}"
+        return OutboundMessage(
+            channel=ctx.msg.channel,
+            chat_id=ctx.msg.chat_id,
+            content=content[:3900],
+        )
+
     router.exact("/key", cmd_key)
     router.prefix("/key ", cmd_key)
     router.exact("/approve", cmd_approve)
@@ -3307,6 +3340,8 @@ def register_builtin_commands(router: CommandRouter) -> None:
     router.prefix("/inspect ", cmd_proxy)
     router.exact("/bounty", cmd_bounty)
     router.prefix("/bounty ", cmd_bounty)
+    router.exact("/gh", cmd_gh)
+    router.prefix("/gh ", cmd_gh)
     router.exact("/purple", cmd_purple)
     router.prefix("/purple ", cmd_purple)
     router.exact("/contests", cmd_contests)

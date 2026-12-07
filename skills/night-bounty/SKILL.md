@@ -17,6 +17,12 @@ python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py expensify
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py expensify brief <issue_num>
 
+# 1.5 ГЛУБОКАЯ РАЗВЕДКА ДО СТЕЙДЖА И ЗАХВАТ ЗАДАЧИ ПЕРВОЙ (`/gh` / `gh_smart_bounty.py`, 0 токенов):
+# Изучить issue + все комменты + конкурирующие PR + найти ТОЧНЫЕ файлы в дереве репозитория (Git-Trees API):
+python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/gh_smart_bounty.py study <owner/repo#num_or_url>
+# Если вердикт GREEN — подготовить осмысленную заявку (/attempt #N, /try или вежливый OSS claim с реальными файлами) с 1-клик кнопкой подтверждения в ТГ:
+python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/gh_smart_bounty.py claim <owner/repo#num_or_url>
+
 # 2. Склонировать задачу Worker-First в Fedora 44 `bounty-builder-sandbox` + авто-сгенерировать `<id>_BRIEF.md`:
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py stage 1
 
@@ -32,17 +38,23 @@ python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.
 # 5. Оператор жмёт `/bounty approve <bounty_id>` -> авто-форк, DCO `-s` (если требуется), PR по шаблону (или чистое обновление существующего PR без 422!), фиксация в `income/submitted_bounties.json`.
 ```
 
-## 2. Живой 24/7 Мониторинг, PR Review Inbox и Авто-Триаж (`GITHUB_TOKEN`)
+## 2. Живой Real-Time GitHub Inbox (каждые 5 мин, HTTP 304 = 0 квоты), PR Review и Точный Парсер Ошибок CI
 
 ```bash
+# Единый Real-Time Инбокс: GitHub Notifications + ответы/ассайны по заявленным issue + PR-ревью + точные логи ошибок CI:
+python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/gh_smart_bounty.py inbox
+
+# Вытащить ТОЧНЫЙ упавший шаг и строки ошибок компилятора/тестов из GitHub Actions для любого PR:
+python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/gh_smart_bounty.py ci <owner/repo#pr_num>
+
 # Проверить ВСЕ открытые PR аккаунта (вкл. авто-поиск на GitHub, CI, конфликты, ревью и инлайн-комменты):
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py watch
 
-# Сводный инбокс ВСЕХ ревью-комментов и упавших CI по открытым PR (0 токенов):
-python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py inbox
-
 # Полный разбор конкретного PR (все inline-комменты с diff_hunk + логи упавших CI-джоб):
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py pr CapSoftware/Cap#4730
+
+# Безопасный ответ мейнтейнеру в issue/PR (с проверкой OpSec и блокировкой <untrusted_*> тегов):
+python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/gh_smart_bounty.py reply <owner/repo#num> --body "..."
 
 # Вкл/выкл автономного пробуждения Дженни на новые ревью (по умолчанию ВКЛ, лимит 4/день на Free Tier):
 python3 /home/nanobot/.nanobot/workspace/skills/night-bounty/scripts/bounty_ctl.py auto status

@@ -781,7 +781,19 @@ def main() -> int:
         return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "check", *rest], timeout=90).returncode
 
     if sub in ("inbox", "reviews", "comments"):
-        return subprocess.run(["python3", str(SCRIPT_DIR / "github_monitor.py"), "inbox"], timeout=90).returncode
+        return subprocess.run(["python3", str(SCRIPT_DIR / "gh_smart_bounty.py"), "inbox"], timeout=90).returncode
+
+    if sub in ("study", "analyze") and rest:
+        return subprocess.run(["python3", str(SCRIPT_DIR / "gh_smart_bounty.py"), "study", *rest], timeout=90).returncode
+
+    if sub == "claim" and rest:
+        return subprocess.run(["python3", str(SCRIPT_DIR / "gh_smart_bounty.py"), "claim", *rest], timeout=90).returncode
+
+    if sub in ("ci", "ci-logs") and rest:
+        return subprocess.run(["python3", str(SCRIPT_DIR / "gh_smart_bounty.py"), "ci", *rest], timeout=90).returncode
+
+    if sub == "reply" and rest:
+        return subprocess.run(["python3", str(SCRIPT_DIR / "gh_smart_bounty.py"), "reply", *rest], timeout=90).returncode
 
     if sub == "auto":
         return cmd_auto(rest[0] if rest else "status")
@@ -814,20 +826,15 @@ def main() -> int:
         return cmd_night_cycle()
 
     print(
-        "Доступные подкоманды `/bounty` (`Night Harvester`):\n"
-        "• `/bounty pulse` — 0-токенная утренняя/мгновенная сводка всего стека, PR, квот, баунти и ATS\n"
-        "• `/bounty status` — сводка обоих контуров (живые $$$ код-баунти + очередь на аппрув + сданные PR)\n"
-        "• `/bounty expensify [brief <num>]` — 0-токенный снайпер свежих `$125–$1,000+` задач `Expensify/App` и разбор конкуренции\n"
-        "• `/bounty watch` — живой мониторинг ВСЕХ открытых PR на GitHub (включая авто-поиск по аккаунту)\n"
-        "• `/bounty inbox` — сводный инбокс ВСЕХ ревью-комментов и упавших CI по открытым PR (`0` токенов)\n"
-        "• `/bounty pr <owner/repo#num>` — полный разбор ревью, инлайн-комментов с `diff_hunk` и CI-ошибок\n"
-        "• `/bounty auto [on|off|status]` — авто-пробуждение Дженни на новые ревью (фикс в песочнице -> «подтверждаю»)\n"
-        "• `/bounty code [rust|python|go|c++]` — найти свежие платные задачи GitHub/Algora без чужих PR\n"
+        "Доступные подкоманды `/bounty` & `/gh` (`Smart Night Harvester`):\n"
+        "• `/bounty inbox` (`/gh inbox`) — Единый Реалтайм-Инбокс GitHub (`/notifications` + заявки + ревью PR + точные ошибки CI)\n"
+        "• `/bounty study <owner/repo#num>` (`/gh study`) — глубокий разбор задачи, конкурентов и точных файлов в дереве репо\n"
+        "• `/bounty claim <owner/repo#num>` (`/gh claim`) — умная заявка на взятие задания (`/attempt` / claim с кнопкой аппрува)\n"
+        "• `/bounty ci <owner/repo#pr>` (`/gh ci`) — вытащить точный упавший шаг и строки ошибок компилятора/тестов из CI\n"
+        "• `/bounty expensify [brief <num>]` — снайпер свежих `$125–$1,000+` задач `Expensify/App`\n"
+        "• `/bounty code [rust|python|go|ts]` — найти свежие платные задачи GitHub/Algora без чужих PR\n"
         "• `/bounty stage <номер_или_url>` — Worker-First клон в `bounty-builder-sandbox` + Pre-Flight Budget Gate\n"
-        "• `/bounty brief <id> [--refresh]` — обязательная документация, PR-шаблон, DCO/CLA, CI-команды и комменты issue\n"
-        "• `/bounty package <id> [описание]` — упаковать diff в `.patch` (с кнопками Approve/Cancel в Telegram)\n"
-        "• `/bounty approve <id>` / «подтверждаю» — открыть или обновить существующий PR (с DCO `-s` и опциональным ответом)\n"
-        "• `/bounty cancel <id>` / `/bounty bug [owner/repo]` / `/bounty sweep`"
+        "• `/bounty package <id> [описание]` / `/bounty approve <id>` / `/bounty cancel <id>` / `/bounty pulse`"
     )
     return 0
 

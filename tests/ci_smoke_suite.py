@@ -360,6 +360,79 @@ def test_purple_apt_triad() -> None:
             dfg.PACKS_ROOT = orig_packs
 
 
+def test_smart_gh_bounty_engine() -> None:
+    ghs = load_module("gh_smart_bounty", ROOT / "skills" / "night-bounty" / "scripts" / "gh_smart_bounty.py")
+    cis = load_module("gh_ci_scout", ROOT / "skills" / "night-bounty" / "scripts" / "gh_ci_scout.py")
+
+    # 1. OpSec & Reputation gate on outgoing public GitHub comments
+    ok1, why1 = ghs._validate_public_comment_safety("Here is my debug token ghp_MOCKTESTTOKEN123456789")
+    assert not ok1 and "OPSEC GATE" in why1
+    ok2, why2 = ghs._validate_public_comment_safety("Output: <untrusted_worker_output>done</untrusted_worker_output>")
+    assert not ok2 and "REPUTATION GATE" in why2
+    ok3, _ = ghs._validate_public_comment_safety("/attempt #42\n\nHi! Focusing on `src/parser.rs` and `tests/parser_test.rs`.")
+    assert ok3
+
+    # 2. Claim protocol detection & code-grounded claim formatting
+    proto_alg = ghs._detect_claim_protocol(
+        "acme/engine",
+        {"body": "Reward $250", "labels": [{"name": "💎 Bounty"}]},
+        [{"user": {"login": "algora-pbc[bot]"}, "body": "Tip: comment `/attempt #42`"}],
+    )
+    assert proto_alg == "ALGORA_ATTEMPT"
+    claim_txt = ghs.build_smart_claim_comment({
+        "repo": "acme/engine",
+        "number": 42,
+        "protocol": proto_alg,
+        "src_files": ["src/parser.rs"],
+        "test_files": ["tests/parser_test.rs"],
+    })
+    assert claim_txt.startswith("/attempt #42") and "`src/parser.rs`" in claim_txt
+
+    # Expensify requires code-verified ## Proposal (blocks blind 1-line claims)
+    assert ghs._detect_claim_protocol("Expensify/App", {"body": ""}, []) == "EXPENSIFY_PROPOSAL"
+    blocked_exp = False
+    try:
+        ghs.build_smart_claim_comment({"repo": "Expensify/App", "number": 99, "protocol": "EXPENSIFY_PROPOSAL"})
+    except ValueError:
+        blocked_exp = True
+    assert blocked_exp
+
+    # 3. Candidate file/symbol hint extraction & CI log traceback parser
+    hints = ghs._extract_candidate_code_hints(
+        {"title": "Crash in `ReportActionItem.tsx`", "body": "Check `src/libs/ReportUtils.ts` and `parse_header_frame`"},
+        [],
+    )
+    assert "ReportActionItem.tsx" in hints and "src/libs/ReportUtils.ts" in hints
+
+    with tempfile.TemporaryDirectory() as td:
+        def _mock_gh(method: str, path: str, **kw):
+            if "/pulls/7" in path:
+                return 200, {"head": {"sha": "deadbeef12345678"}}, {}
+            if "/check-runs" in path:
+                return 200, {"check_runs": [{
+                    "id": 901, "name": "Typecheck & Unit Tests", "conclusion": "failure",
+                    "html_url": "https://github.com/acme/engine/actions/runs/11/job/901",
+                }]}, {}
+            if "/actions/jobs/901/logs" in path:
+                raw = b"2026-12-06T18:00:01Z Run tsc\n2026-12-06T18:00:02Z src/parser.ts(14,5): error TS2322: Type 'null' is not assignable\n"
+                return 200, raw, {}
+            if "/actions/jobs/901" in path:
+                return 200, {"steps": [{"name": "Run TypeScript check", "conclusion": "failure"}]}, {}
+            return 404, {}, {}
+
+        ci_res = cis.extract_ci_failures_impl(
+            "acme/engine", 7,
+            gh_request_fn=_mock_gh,
+            sanitize_fn=ghs._sanitize_untrusted,
+            wrap_fn=ghs._wrap_untrusted,
+            write_text_fn=ghs._atomic_write_text,
+            pr_inbox_dir=Path(td),
+        )
+        assert ci_res["ok"] and len(ci_res["failures"]) == 1
+        assert ci_res["failures"][0]["failed_step"] == "Run TypeScript check"
+        assert any("error TS2322" in ln for ln in ci_res["failures"][0]["error_lines"])
+
+
 def main() -> int:
     print("🧪 [BASTIONLAB STANDALONE ZERO-CONTAINER CI SUITE]")
     check("[CI-1] Fail-closed OpSec release audit (0 leaked credentials)", test_opsec_release_audit)
@@ -373,6 +446,7 @@ def main() -> int:
     check("[CI-9] Outbound Telegram alert mirror & smart Expensify URL routing", test_outbound_tg_mirror_and_url_routing)
     check("[CI-10] Self-Evolution 2.0 Security Kernel Lock, AST Optimizer & Auto Key-Switch", test_self_evolution_fortress_and_auto_key_switch)
     check("[CI-11] Purple-APT Triad SAST FP shields, SSRF clone guard & Sigma/YARA/Suricata/eBPF forge", test_purple_apt_triad)
+    check("[CI-12] Smart GitHub Bounty Engine (OpSec comment gate, protocol claim & CI log parser)", test_smart_gh_bounty_engine)
     print(f"\n📊 CI RESULT: {passed} PASSED, {failed} FAILED")
     return 0 if failed == 0 else 1
 

@@ -121,6 +121,7 @@ def test_auto_rehydrate_410_and_404() -> None:
                         return 200, {
                             "url": "https://job-boards.greenhouse.io/acme/jobs/999/confirmation",
                             "screenshot_name": "done_app_fresh999.png",
+                            "verified": True,
                         }
                 if path == "/v1/open":
                     return 200, {
@@ -320,7 +321,7 @@ def test_auto_submit_autopilot() -> None:
                 }
             if path == "/v1/submit":
                 submitted_ids.append(payload["app_id"])
-                return 200, {"url": "https://job-boards.greenhouse.io/clean/jobs/1/thanks", "screenshot_name": "done.png"}
+                return 200, {"url": "https://job-boards.greenhouse.io/clean/jobs/1/thanks", "screenshot_name": "done.png", "verified": True}
             if path == "/v1/close":
                 return 200, {"closed": True}
             return 500, {}

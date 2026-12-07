@@ -546,7 +546,7 @@ def test_core_static_integrity_and_autonomy_contracts() -> None:
     # Core autonomy & safety contract checks
     fb_src = (ROOT / "core_extensions" / "fallback_provider.py").read_text(encoding="utf-8")
     assert "import os" in fb_src and "last_used_model" in fb_src
-    tg_src = (ROOT / "core_extensions" / "telegram_manifest.py").read_text(encoding="utf-8")
+    tg_src = (ROOT / "core_extensions" / "telegram_runtime.py").read_text(encoding="utf-8")
     assert "inline_keyboards: bool = True" in tg_src
     aff_src = (ROOT / "core_extensions" / "affect.py").read_text(encoding="utf-8")
     assert "CODE_BOUNTY_HYDROGEN_KEYWORDS" in aff_src and "LEGAL_COUNSEL_KEYWORDS" in aff_src and "build_legal_counsel_directive" in aff_src

@@ -361,7 +361,7 @@ async def test_t5_router_streaming_tools_and_keys() -> None:
         streamed_deltas.append(txt)
 
     partial = LLMResponse(
-        content="Основные данные (И",
+        content="Основные данные (",
         finish_reason="stop",
         usage=LLMUsage.reported(input_tokens=100, output_tokens=6, total_tokens=106),
     )

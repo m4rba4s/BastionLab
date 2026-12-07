@@ -435,6 +435,34 @@ def test_smart_gh_bounty_engine() -> None:
         assert any("error TS2322" in ln for ln in ci_res["failures"][0]["error_lines"])
 
 
+def test_slovak_legal_counsel_engine() -> None:
+    leg = _load("ci_sk_law_research", "skills/sk-legal-counsel/scripts/sk_law_research.py")
+
+    # 1. Statute reference resolution & topic routing
+    assert leg.parse_statute_ref("ustava")[:2] == (1992, 460)
+    assert leg.parse_statute_ref("404/2011")[:2] == (2011, 404)
+    assert "cudzinci" in leg.route_statutes_for_query("prechodný pobyt cudzinecká polícia")
+    assert "praca" in leg.route_statutes_for_query("výpoveď z pracovného pomeru")
+
+    # 2. Exact § / Čl. extraction from statute text
+    sample = "Čl. 45\nText.\nČl. 46\n(1) Každý sa môže domáhať svojho práva na súde.\nČl. 47\nĎalší článok."
+    ext = leg.extract_provision(sample, "Čl. 46")
+    assert "Každý sa môže domáhať" in ext and "Čl. 47" not in ext
+
+    # 3. Multilingual Legal Anti-Slop Gate (blocks SK AI clichés, Markdown bold, placeholders; passes clean Slovak legal prose)
+    sloppy = "V dnešnej dobe je dôležité poznamenať **tento fakt** [doplniť] bez citácie."
+    r_bad = leg.check_legal_slop(sloppy, is_formal_letter=True)
+    assert not r_bad["ok"] and r_bad["score"] <= 2
+
+    clean = (
+        "Vec: Odvolanie proti rozhodnutiu č. 123/2026\n\n"
+        "Podľa § 53 a § 54 zákona č. 71/1967 Zb. o správnom konaní podávam v zákonnej lehote odvolanie. "
+        "Správny orgán nevyhodnotil predložené doklady podľa § 32 zákona č. 404/2011 Z. z."
+    )
+    r_ok = leg.check_legal_slop(clean, is_formal_letter=True)
+    assert r_ok["ok"] and r_ok["score"] == 5
+
+
 def main() -> int:
     print("🧪 [BASTIONLAB STANDALONE ZERO-CONTAINER CI SUITE]")
     check("[CI-1] Fail-closed OpSec release audit (0 leaked credentials)", test_opsec_release_audit)
@@ -449,6 +477,7 @@ def main() -> int:
     check("[CI-10] Self-Evolution 2.0 Security Kernel Lock, AST Optimizer & Auto Key-Switch", test_self_evolution_fortress_and_auto_key_switch)
     check("[CI-11] Purple-APT Triad SAST FP shields, SSRF clone guard & Sigma/YARA/Suricata/eBPF forge", test_purple_apt_triad)
     check("[CI-12] Smart GitHub Bounty Engine (OpSec comment gate, protocol claim & CI log parser)", test_smart_gh_bounty_engine)
+    check("[CI-13] Adaptive Slovak & EU Legal Counsel (statute parser, § extractor & SK/RU/EN Anti-Slop gate)", test_slovak_legal_counsel_engine)
     print(f"\n📊 CI RESULT: {passed} PASSED, {failed} FAILED")
     return 0 if failed == 0 else 1
 

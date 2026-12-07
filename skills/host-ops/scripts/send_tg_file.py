@@ -90,7 +90,11 @@ def send_telegram_text(
     mirror_source: str = "proactive",
 ) -> dict:
     """Send a proactive Telegram text message with optional inline action buttons."""
-    token, chat_id = _resolve_tg_creds()
+    try:
+        token, chat_id = _resolve_tg_creds()
+    except Exception as e:
+        print(f"[Telegram Mock] Missing credentials: {e} | Text: {text}")
+        return {"ok": False, "error": str(e)}
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload: dict = {
         "chat_id": chat_id,

@@ -166,6 +166,47 @@ def is_code_bounty_prompt(msg_text: str | None) -> bool:
     return any(k in low for k in CODE_BOUNTY_HYDROGEN_KEYWORDS)
 
 
+LEGAL_COUNSEL_KEYWORDS = (
+    "адвокат", "юрист", "юридическ", "юрисдикц", "правов", "законодател", "конституц",
+    "slov-lex", "slovlex", "zakonypreludi", "ústav", "zákonník", "zákon č.", "z. z.",
+    "параграф", "иск ", "исков", "претенз", "жалоб", "апелляц", "нотариус", "досудебн",
+    "cudzineck", "pobyt", "внж", "пмж", "полиция по делам иностранцев", "živnos",
+    "s.r.o.", "daňov", "odvolan", "výzva", "námietk", "sťažnos", "zmluv", "договор",
+    "инспекция труда", "inšpektorát práce", "úooú", "reklamác", "рекламац", "exekúc",
+    "выселен", "депозит", "кауция", "kaucia", "/legal", "/law", "advokát", "advokac",
+)
+
+
+def is_legal_counsel_prompt(msg_text: str | None) -> bool:
+    """Return True when the user requests legal advice, statutory analysis, or official legal drafting (SK/EU)."""
+    low = (msg_text or "").strip().lower()
+    if not low:
+        return False
+    return any(k in low for k in LEGAL_COUNSEL_KEYWORDS)
+
+
+def build_legal_counsel_directive() -> str:
+    """Return compact adaptive system directive for Elite Slovak Republic & EU Legal Counsel mode."""
+    return (
+        "\n\n## [ADAPTIVE MODE: ELITE SLOVAK REPUBLIC & EU LEGAL COUNSEL]\n"
+        "You are operating as an elite Slovak & EU legal advisor and drafter (`advokát`-grade precision).\n"
+        "1. **VERIFY-FIRST STATUTORY LAW (ZERO HALLUCINATED `§`):** NEVER cite any Slovak statute (`Z. z.` / `Zb.`), "
+        "paragraph (`§`), or article of `Ústava SR (460/1992 Zb.)` from memory! FIRST run:\n"
+        "   - `python3 skills/sk-legal-counsel/scripts/sk_law_research.py constitution <čl.>`\n"
+        "   - `python3 skills/sk-legal-counsel/scripts/sk_law_research.py law <num/year|alias> --para <§>`\n"
+        "   - `python3 skills/sk-legal-counsel/scripts/sk_law_research.py search \"<query>\"`\n"
+        "   Check EU law supremacy (`čl. 7 ods. 2 Ústavy SR`) when GDPR, consumer, residency, or cyber rules apply.\n"
+        "2. **ZERO AI SLOP (`slopmonster` + HUMAN ATTORNEY PROSE):** Read `skills/slopmonster/SKILL.md` when drafting. "
+        "Official Slovak/Russian/English legal letters (`Predžalobná výzva`, `Odvolanie`, `Sťažnosť`, `Žiadosť`, `Odstúpenie`) "
+        "MUST read like a seasoned Bratislava attorney wrote them: crisp, factual, dry, zero Markdown `**bold**` or emojis inside "
+        "the letter body, zero AI clichés (`V dnešnej dobe`, `Je dôležité poznamenať`, `В современном мире`, `Важно отметить`), "
+        "no em-dash spam. ALWAYS run `sk_law_research.py slopcheck --text \"...\"` and rewrite until `5/5 HUMAN-GRADE LEGAL PROSE`!\n"
+        "3. **ACTIONABLE OUTPUT:** Give clear legal qualification, statutory deadlines (`lehoty`), verified Slov-Lex citations, "
+        "concrete procedural steps (`eSchránka / slovensko.sk`, `doporučene s doručenkou`), and the clean ready-to-send letter "
+        "(saved `0600` via `sk_law_research.py save-draft` if long)."
+    )
+
+
 def has_active_staged_bounty(workspace: Path | None) -> bool:
     """Return True if workspace has at least one active STAGED_FOR_PATCH / PATCH_PACKAGED code bounty."""
     if workspace is None:
@@ -243,6 +284,10 @@ def select_adaptive_preset(
     # never drifting to Carbon/Neon or downgrading to hydrogen_low/medium.
     if is_code_bounty_prompt(raw) or has_active_staged_bounty(workspace):
         return "hydrogen_extra" if ctx_tok >= 64_000 else "hydrogen_high"
+
+    # 1.6. ADAPTIVE ELITE LEGAL COUNSEL MODE (Slovakia & EU Jurisdiction):
+    if is_legal_counsel_prompt(raw):
+        return "hydrogen_high"
 
     # 2. Short continuation words preserve the active valid preset for multi-turn continuity
     clean_words = re.sub(r"[^\w\sа-яё]", "", text).strip()

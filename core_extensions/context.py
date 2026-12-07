@@ -652,16 +652,23 @@ class ContextBuilder:
     ) -> list[dict[str, Any]]:
         """Build a model transcript while preserving the fresh-turn boundary."""
         root = workspace or self.workspace
+        sys_prompt = self.build_system_prompt(
+            channel=channel,
+            session_summary=transcript.session_summary,
+            workspace=root,
+            include_memory=include_memory,
+            history=transcript.history,
+        )
+        try:
+            from nanobot.agent.affect import build_legal_counsel_directive, is_legal_counsel_prompt
+            if is_legal_counsel_prompt(transcript.current_message):
+                sys_prompt = sys_prompt + build_legal_counsel_directive()
+        except Exception:
+            pass
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
-                "content": self.build_system_prompt(
-                    channel=channel,
-                    session_summary=transcript.session_summary,
-                    workspace=root,
-                    include_memory=include_memory,
-                    history=transcript.history,
-                ),
+                "content": sys_prompt,
             },
             *transcript.history,
         ]

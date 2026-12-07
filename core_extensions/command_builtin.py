@@ -324,6 +324,14 @@ BUILTIN_COMMAND_SPECS: tuple[BuiltinCommandSpec, ...] = (
         accepts_args=True,
     ),
     BuiltinCommandSpec(
+        "/legal",
+        "Elite Slovak & EU Legal Counsel — Live Slov-Lex/Ústava SR Lookup & Anti-Slop Gate (Zero-Token)",
+        "Fetch live Slovak statutes & Constitution (`460/1992 Zb.`), search codes, and run SK/RU/EN legal Anti-Slop checks (`/legal [catalog|constitution <čl.>|law <num/year> --para <§>|search <q>|slopcheck]`).",
+        "scale",
+        "[catalog|constitution|law|search|slopcheck]",
+        accepts_args=True,
+    ),
+    BuiltinCommandSpec(
         "/purple",
         "Purple-APT Triad: Web3/Systems Audit, CISA KEV & Sigma/YARA/eBPF Forge (Zero-Token)",
         "Run authorized Web3/Systems SAST, Sherlock/Code4rena USDC contest radar, CISA KEV intel & Sigma/YARA/Suricata/eBPF rule forge (`/purple [status|contests|kev|audit <repo>|detect <cve>|chain <repo>]`).",
@@ -3318,6 +3326,31 @@ def register_builtin_commands(router: CommandRouter) -> None:
             content=content[:3900],
         )
 
+    async def cmd_legal(ctx: CommandContext) -> OutboundMessage:
+        """Zero-token Elite Slovak & EU Legal Counsel lookup & Anti-Slop gate (`/legal`, `/law`)."""
+        import shlex
+        workspace = ctx.loop.workspace
+        legal_script = workspace / "skills" / "sk-legal-counsel" / "scripts" / "sk_law_research.py"
+        raw = ctx.args.strip()
+        try:
+            argv = shlex.split(raw) if raw else ["catalog"]
+            proc = await asyncio.create_subprocess_exec(
+                "python3",
+                str(legal_script),
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+            content = out.decode("utf-8", errors="replace").strip() or "✅ Выполнено."
+        except Exception as e:
+            content = f"⚠️ Ошибка Slovak Legal Counsel (/legal): {e}"
+        return OutboundMessage(
+            channel=ctx.msg.channel,
+            chat_id=ctx.msg.chat_id,
+            content=content[:3900],
+        )
+
     router.exact("/key", cmd_key)
     router.prefix("/key ", cmd_key)
     router.exact("/approve", cmd_approve)
@@ -3342,6 +3375,10 @@ def register_builtin_commands(router: CommandRouter) -> None:
     router.prefix("/bounty ", cmd_bounty)
     router.exact("/gh", cmd_gh)
     router.prefix("/gh ", cmd_gh)
+    router.exact("/legal", cmd_legal)
+    router.prefix("/legal ", cmd_legal)
+    router.exact("/law", cmd_legal)
+    router.prefix("/law ", cmd_legal)
     router.exact("/purple", cmd_purple)
     router.prefix("/purple ", cmd_purple)
     router.exact("/contests", cmd_contests)

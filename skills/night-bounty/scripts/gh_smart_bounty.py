@@ -620,6 +620,7 @@ def sync_realtime_inbox(*, notify_tg: bool = False, quiet: bool = False) -> int:
                     buttons.append([("🚀 Стейдж назначенной задачи", f"/bounty stage https://github.com/{repo_full}/issues/{m_num.group(1)}")])
 
     # B. Watched Claimed / Proposed Issues
+    proactive_events: list[dict[str, Any]] = []
     claimed_db = _load_json(CLAIMED_JSON, {})
     if isinstance(claimed_db, dict):
         changed_claims = False
@@ -643,6 +644,10 @@ def sync_realtime_inbox(*, notify_tg: bool = False, quiet: bool = False) -> int:
                 changed_claims = True
                 realtime_alerts.append(f"🎉 **[ASSIGNED TO YOU!]** `{repo}#{num}` назначена на `@{self_login}`! Можно кодить и слать PR.")
                 buttons.append([("🚀 Стейдж в Worker", f"/bounty stage {crec.get('url')}")])
+                proactive_events.append({
+                    "fingerprint": f"assign:{repo}#{num}", "pr_key": f"{repo}#{num}", "pr_url": crec.get("url") or "",
+                    "bounty_id": cid, "reasons": ["ASSIGNED_TO_YOU"], "sample_comments": [],
+                })
 
             _, icoms, _ = _gh_request("GET", f"/repos/{repo}/issues/{num}/comments?per_page=20", timeout=10)
             seen_cids = set(str(x) for x in (crec.get("seen_comment_ids") or []))
@@ -658,16 +663,20 @@ def sync_realtime_inbox(*, notify_tg: bool = False, quiet: bool = False) -> int:
                 changed_claims = True
                 snip = _clean_review_markdown(str(c.get("body") or "")).replace("\n", " ")[:150]
                 realtime_alerts.append(f"💬 **[ISSUE REPLY]** `{repo}#{num}` от `@{author}`: \"{snip}\"")
+                if not _is_bot_user(c.get("user")):
+                    proactive_events.append({
+                        "fingerprint": f"iss_reply:{repo}#{num}:{cm_id}", "pr_key": f"{repo}#{num}",
+                        "pr_url": crec.get("url") or "", "bounty_id": cid, "reasons": ["CLAIMED_ISSUE_REPLY", "human"],
+                        "sample_comments": [{"author": author, "is_bot": False, "location": "", "body": snip}],
+                    })
             crec["seen_comment_ids"] = sorted(seen_cids)[-40:]
         if changed_claims:
             _atomic_write_json(CLAIMED_JSON, claimed_db)
 
     # C. Sync Open PRs via github_monitor.py + Extract Exact CI Failing Logs
     subprocess.run(
-        [sys.executable, str(SCRIPT_DIR / "github_monitor.py"), "check", "--quiet"],
-        capture_output=True,
-        text=True,
-        timeout=75,
+        [sys.executable or "python3", str(SCRIPT_DIR / "github_monitor.py"), "check", "--quiet"],
+        capture_output=True, text=True, timeout=75,
     )
     pr_state = _load_json(INCOME_DIR / "pr_monitor_state.json", {})
     prs_map = (pr_state.get("prs") if isinstance(pr_state, dict) else {}) or {}
@@ -685,11 +694,8 @@ def sync_realtime_inbox(*, notify_tg: bool = False, quiet: bool = False) -> int:
                 top_f = ci_ext["failures"][0]
                 first_err = (top_f.get("error_lines") or ["check logs"])[0]
                 ci_error_digest[pr_key] = {
-                    "head_sha": sha,
-                    "job": top_f["name"],
-                    "step": top_f["failed_step"],
-                    "first_error": first_err,
-                    "error_lines": (top_f.get("error_lines") or [])[:6],
+                    "head_sha": sha, "job": top_f["name"], "step": top_f["failed_step"],
+                    "first_error": first_err, "error_lines": (top_f.get("error_lines") or [])[:6],
                 }
                 if seen_ci_shas.get(pr_key) != sha:
                     seen_ci_shas[pr_key] = sha
@@ -697,6 +703,14 @@ def sync_realtime_inbox(*, notify_tg: bool = False, quiet: bool = False) -> int:
                         f"🔴 **[CI ERROR ROOT-CAUSE]** `{pr_key}` (`{top_f['name']}` -> `{top_f['failed_step'] or 'step'}`): `{first_err[:120]}`"
                     )
                     buttons.append([(f"🔧 Лог CI {pr_key[:20]}", f"/gh ci {pr_key}")])
+                    proactive_events.append({
+                        "fingerprint": f"ci_fail:{pr_key}:{sha[:10]}", "pr_key": pr_key,
+                        "pr_url": pr_info.get("pr_url") or "", "bounty_id": pr_info.get("id") or "",
+                        "head_ref": pr_info.get("head_ref") or "", "usd": pr_info.get("usd") or "?",
+                        "inbox_path": str(PR_INBOX_DIR / f"{repo.replace('/', '__')}_PR{pr_num}_CI_ERRORS.md"),
+                        "reasons": ["CI_FAILED"],
+                        "sample_comments": [{"author": "github-actions", "is_bot": True, "location": f" ({top_f['failed_step'] or top_f['name']})", "body": first_err[:200]}],
+                    })
 
     # Also transmit PR deltas detected by github_monitor
     for d in (pr_state.get("last_deltas") or []) if isinstance(pr_state, dict) else []:
@@ -712,11 +726,8 @@ def sync_realtime_inbox(*, notify_tg: bool = False, quiet: bool = False) -> int:
             live_b = _load_json(INCOME_DIR / "live_code_bounties.json", [])
             if isinstance(live_b, list) and live_b:
                 run_proactive_first_mover_scout(
-                    live_bounties=live_b,
-                    seen_scout_ids=seen_scouts,
-                    study_fn=study_issue,
-                    send_tg_fn=send_telegram_text,
-                    notify_tg=True,
+                    live_bounties=live_b, seen_scout_ids=seen_scouts, study_fn=study_issue,
+                    send_tg_fn=send_telegram_text, notify_tg=True,
                 )
         except Exception:
             pass
@@ -729,6 +740,7 @@ def sync_realtime_inbox(*, notify_tg: bool = False, quiet: bool = False) -> int:
         "notifications_last_modified": last_mod,
         "unread_notifications": unread_notifs[:20],
         "ci_error_digest": ci_error_digest,
+        "proactive_events": proactive_events[:10],
         "seen_notif_ids": sorted(seen_notif_ids)[-200:],
         "seen_scout_ids": sorted(seen_scouts)[-200:],
         "seen_ci_failure_shas": seen_ci_shas,

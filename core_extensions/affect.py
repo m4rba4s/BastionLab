@@ -149,7 +149,8 @@ def build_security_rd_context(msg_text: str | None) -> str | None:
 
 CODE_BOUNTY_HYDROGEN_KEYWORDS = (
     "баунти", "bounty", "кодбаунти", "код-баунти", "expensify", "algora", "opire", "polar",
-    "pull request", "пулл-реквест", "pr #", "pr#", "github.com/", "github", "гитхаб", "в гите",
+    "pull request", "пулл-реквест", "pr #", "pr#", "github.com/", "github", "гитхаб", "в гите", "гита",
+    "инбокс", "inbox", "ревью", "review", "репозитор", "проверь pr", "проверь пр", "ci ",
     "issue #", "ишью", "/gh ", "gh_smart_bounty", "claim", "клейм", "/attempt",
     "bounty_ctl", "worker_ctl", "cb_", "патч", "patch", "ветк", "branch",
     "ассигн", "assign", "proposal", "пропозал", "jest", "pytest", "cargo test",

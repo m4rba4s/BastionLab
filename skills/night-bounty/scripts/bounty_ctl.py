@@ -562,6 +562,32 @@ def cmd_approve(bounty_id: str) -> int:
             print(f"🔄 **[СУЩЕСТВУЮЩИЙ PR ОБНОВЛЁН | `${rec.get('usd')}` | `{branch_name}`]**{reply_tag} -> {existing_pr_url}")
             return 0
 
+        # Expensify/App Assignee Pre-Flight Gate: never open a new PR without being assigned (bot closes in 15s!)
+        if repo_slug.lower() == "expensify/app":
+            try:
+                req_iss = urllib.request.Request(
+                    f"https://api.github.com/repos/{repo_slug}/issues/{rec['issue_number']}",
+                    headers=headers,
+                )
+                with urllib.request.urlopen(req_iss, timeout=15) as riss:
+                    iss_meta = json.loads(riss.read().decode("utf-8"))
+                assignees = [
+                    str(a.get("login") or "").lower()
+                    for a in (iss_meta.get("assignees") or [])
+                    if isinstance(a, dict)
+                ]
+                if fork_owner.lower() not in assignees:
+                    print(
+                        f"⛔ **[EXPENSIFY ASSIGNEE GATE]** `@{fork_owner}` НЕ назначен (`assignees={assignees}`) в "
+                        f"`Expensify/App#{rec['issue_number']}`!\n"
+                        "Открытие PR без ассайна приведёт к мгновенному авто-закрытию ботом (`@github-actions[bot]`).\n"
+                        f"👉 Сначала подай код-подтверждённый `## Proposal` через `/gh claim Expensify/App#{rec['issue_number']} --note \"## Proposal...\"` "
+                        "и дождись `🎉 ASSIGNED TO YOU!` от 5-минутного мониторинга."
+                    )
+                    return 1
+            except Exception as exc:
+                print(f"⚠️ Expensify Assignee Gate check warning: {exc}")
+
         # Build compliant PR body (custom body file > structured summary + optional Algora /claim)
         custom_body_path = STAGED_DIR / f"{bounty_id}_pr_body.md"
         if custom_body_path.is_file():
@@ -577,6 +603,10 @@ def cmd_approve(bounty_id: str) -> int:
             if rules.get("uses_algora_claim"):
                 body_parts.append(f"/claim #{rec['issue_number']}")
             pr_body = "\n\n".join(body_parts)
+        if repo_slug.lower() == "expensify/app":
+            exp_link = f"$ https://github.com/Expensify/App/issues/{rec['issue_number']}"
+            if exp_link not in pr_body:
+                pr_body = f"{exp_link}\n\n{pr_body}"
 
         pr_payload = json.dumps({
             "title": rec.get("summary") or f"fix: resolve #{rec['issue_number']}",

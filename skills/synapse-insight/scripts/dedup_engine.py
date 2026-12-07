@@ -167,8 +167,12 @@ def extract_hard_anchor(
 
     # 3. Job employer + role anchor (only when company is a real named employer, not generic board placeholder)
     if k == "job":
-        comp_norm = re.sub(r"[^\w\s]", " ", (company or "").lower())
-        comp_norm = re.sub(r"\b(?:inc|ltd|llc|gmbh|s\.?r\.?o\.?|a\.?s\.?|corp|technologies|labs|group)\b", " ", comp_norm)
+        comp_norm = re.sub(
+            r"(?i)\b(?:spol\.?\s*s\.?\s*r\.?\s*o\.?|s\.?\s*r\.?\s*o\.?|a\.?\s*s\.?|inc\.?|ltd\.?|llc\.?|gmbh|corp\.?|technologies|labs|group)\b",
+            " ",
+            (company or "").lower(),
+        )
+        comp_norm = re.sub(r"[^\w\s]", " ", comp_norm)
         comp_norm = re.sub(r"\s+", " ", comp_norm).strip()
         role_norm = _norm_job_text(title)
         if comp_norm and (company or "").strip().lower() not in _GENERIC_EMPLOYERS and len(role_norm) >= 4:

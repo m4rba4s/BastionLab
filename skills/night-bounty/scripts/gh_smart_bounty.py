@@ -177,11 +177,16 @@ def _gh_request(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            chunk = resp.read(384_000 if raw_bytes else 2_000_000)
+            chunk = resp.read(384_000 if raw_bytes else 12_000_000)
             if raw_bytes:
                 return resp.status, chunk, resp_hdrs
             txt = chunk.decode("utf-8", "ignore")
-            return resp.status, (json.loads(txt) if txt.strip() else {}), resp_hdrs
+            if not txt.strip():
+                return resp.status, {}, resp_hdrs
+            try:
+                return resp.status, json.loads(txt), resp_hdrs
+            except json.JSONDecodeError:
+                return resp.status, {"truncated": True}, resp_hdrs
     except urllib.error.HTTPError as exc:
         resp_hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
         if exc.code == 304:
@@ -237,38 +242,44 @@ def _extract_candidate_code_hints(issue: dict[str, Any], comments: list[dict[str
 
 
 def _match_repo_files(repo: str, default_branch: str, hints: list[str]) -> tuple[list[str], list[str]]:
-    """Use 1 GitHub Git-Tree API call to pinpoint real source and test files matching issue hints."""
+    """Pinpoint real source/test files via Git-Trees API with automatic Code-Search fallback for monorepos."""
     if not hints:
-        return [], []
-    code, tree_data, _ = _gh_request(
-        "GET",
-        f"/repos/{repo}/git/trees/{urllib.parse.quote(default_branch)}?recursive=1",
-        timeout=12,
-    )
-    if code != 200 or not isinstance(tree_data, dict):
         return [], []
     src_hits: list[str] = []
     test_hits: list[str] = []
-    low_hints = [h.lower().rsplit("/", 1)[-1].split(".")[0] for h in hints if len(h) >= 4]
-    exact_paths = {h.lower().lstrip("./") for h in hints if "/" in h or "." in h}
 
-    for entry in tree_data.get("tree") or []:
-        if not isinstance(entry, dict) or entry.get("type") != "blob":
-            continue
-        p = str(entry.get("path") or "")
+    def _add_path(p: str) -> None:
         lp = p.lower()
-        base = lp.rsplit("/", 1)[-1]
-        matched = (lp in exact_paths) or any(h in lp for h in exact_paths) or any(
-            len(stem) >= 5 and stem in base for stem in low_hints
-        )
-        if not matched:
-            continue
         if any(t in lp for t in ("test", "spec", "__tests__")):
             if p not in test_hits and len(test_hits) < 8:
                 test_hits.append(p)
-        else:
-            if p not in src_hits and len(src_hits) < 10:
-                src_hits.append(p)
+        elif p not in src_hits and len(src_hits) < 10:
+            src_hits.append(p)
+
+    code, tree_data, _ = _gh_request(
+        "GET", f"/repos/{repo}/git/trees/{urllib.parse.quote(default_branch)}?recursive=1", timeout=12
+    )
+    if code == 200 and isinstance(tree_data, dict) and tree_data.get("tree"):
+        low_hints = [h.lower().rsplit("/", 1)[-1].split(".")[0] for h in hints if len(h) >= 4]
+        exact_paths = {h.lower().lstrip("./") for h in hints if "/" in h or "." in h}
+        for entry in tree_data.get("tree") or []:
+            if not isinstance(entry, dict) or entry.get("type") != "blob":
+                continue
+            p = str(entry.get("path") or "")
+            lp = p.lower()
+            base = lp.rsplit("/", 1)[-1]
+            if (lp in exact_paths) or any(h in lp for h in exact_paths) or any(
+                len(stem) >= 5 and stem in base for stem in low_hints
+            ):
+                _add_path(p)
+    if not src_hits and not test_hits:
+        for h in hints[:2]:
+            q = urllib.parse.quote(f"{h} repo:{repo}")
+            sc, sdata, _ = _gh_request("GET", f"/search/code?q={q}&per_page=8", timeout=10)
+            if sc == 200 and isinstance(sdata, dict):
+                for it in sdata.get("items") or []:
+                    if isinstance(it, dict) and it.get("path"):
+                        _add_path(str(it["path"]))
     return src_hits, test_hits
 
 

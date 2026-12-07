@@ -186,29 +186,27 @@ def extract_hard_anchor(
 
 
 def _tokenize_features(title: str, text: str, extra: str = "") -> list[tuple[str, float]]:
-    """Build hybrid word + character 3-gram + entity-weighted feature list (pure Python, multilingual)."""
+    """Build hybrid word + character 3-gram feature list (pure Python, multilingual).
+
+    Note: CVE IDs are stripped from the Tier-2 semantic vector because Tier-1 handles exact CVE
+    matching in O(1); keeping them out of the L2 vector prevents norm skew when merging a
+    CVE-numbered advisory with an earlier unnumbered PoC writeup describing the same bug.
+    """
     feats: list[tuple[str, float]] = []
-    # Title carries 2.0x weight over body text
     for part, weight in ((title or "", 2.0), (extra or "", 1.5), (text or "", 1.0)):
-        low = part.lower()
-        # Boost CVE / technical identifiers
-        for cve in _CVE_RX.findall(part):
-            feats.append((f"ent:{cve.upper()}", 3.5))
+        low = _CVE_RX.sub(" ", part).lower()
         words = re.findall(r"[^\W_]{2,}", low, re.UNICODE)
         filtered = [w for w in words if w not in _STOPWORDS and len(w) >= 2]
         for w in filtered[:120]:
             feats.append((f"w:{w}", weight))
             if len(w) >= 5:
-                # Root prefix handles Slavic/Slovak/Russian inflections (e.g. уязвимость/уязвимости)
                 feats.append((f"p:{w[:5]}", weight * 0.65))
-        # Word bigrams capture phrase semantics ("linux kernel", "security engineer", "sql injection")
         for i in range(min(len(filtered) - 1, 60)):
             feats.append((f"bg:{filtered[i]}_{filtered[i + 1]}", weight * 1.15))
-        # Compact char 3-grams on title for typo/hyphen/compound resilience ("devsecops" vs "dev-sec-ops")
         if weight >= 1.5:
             compact = re.sub(r"[^\w]", "", low)
             for i in range(0, min(len(compact) - 2, 70)):
-                feats.append((f"c3:{compact[i:i + 3]}", 0.35))
+                feats.append((f"c3:{compact[i:i + 3]}", 0.30))
     return feats
 
 

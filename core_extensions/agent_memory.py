@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 import threading
 import weakref
 from contextlib import suppress
@@ -540,14 +541,39 @@ class MemoryStore:
             return text
         return self.default_dream_prompt()
 
+    def _run_hippocampal_pre_consolidation(self) -> str:
+        """Zero-token biomimetic hippocampal clustering, noise pruning & boredom seeding."""
+        scripts_dir = self.workspace / "skills" / "synapse-insight" / "scripts"
+        consolidator = scripts_dir / "dream_consolidator.py"
+        if not consolidator.is_file():
+            return ""
+        try:
+            import importlib.util
+            if str(scripts_dir) not in sys.path:
+                sys.path.insert(0, str(scripts_dir))
+            spec = importlib.util.spec_from_file_location("dream_consolidator", consolidator)
+            if spec is None or spec.loader is None:
+                return ""
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            res = mod.consolidate_hippocampus(workspace=self.workspace, persist_digest=True)
+            digest = str(res.get("digest_md") or "").strip()
+            return digest[:2400]
+        except Exception as exc:
+            logger.debug("Hippocampal pre-consolidation skipped: {}", exc)
+            return ""
+
     def build_dream_prompt(self, *, max_entries: int = 20) -> tuple[str, int] | None:
-        """Build the Dream prompt with unprocessed history context.
+        """Build the Dream prompt with hippocampal vector consolidation digest + unprocessed history.
 
         Returns ``(prompt, last_cursor)`` or ``None`` if nothing to process.
 
         The current contents of the durable memory files (SOUL.md, USER.md,
         memory/MEMORY.md) reach Dream through the normal agent system context.
         """
+        # Always run zero-token hippocampal vector clustering, echo merging & noise pruning during sleep
+        hippo_digest = self._run_hippocampal_pre_consolidation()
+
         last_cursor = self.get_last_dream_cursor()
         entries = self.read_unprocessed_history(since_cursor=last_cursor)
         if not entries:
@@ -559,7 +585,12 @@ class MemoryStore:
             for e in batch
         )
         template = self._dream_template()
-        prompt = f"{template}\n\n## Conversation History\n{history_text}"
+        hippo_section = (
+            f"\n\n## Hippocampal Vector Consolidation & Boredom Digest (Pre-Computed, 0 Tokens)\n{hippo_digest}"
+            if hippo_digest
+            else ""
+        )
+        prompt = f"{template}{hippo_section}\n\n## Conversation History\n{history_text}"
         return (prompt, batch[-1]["cursor"])
 
     def dream_content_diff(self) -> str:

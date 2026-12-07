@@ -354,6 +354,29 @@ def scan_code_bounties(
 
     verified.sort(key=lambda x: (bool(x.get("fast_win")), x["score"], x["usd"]), reverse=True)
     top = verified[:limit]
+    # Sync verified bounties into unified DedupEngine vector store (0 tokens, fails open)
+    try:
+        syn_dir = WORKSPACE / "skills" / "synapse-insight" / "scripts"
+        if syn_dir.is_dir():
+            if str(syn_dir) not in sys.path:
+                sys.path.insert(0, str(syn_dir))
+            from dedup_engine import DedupEngine
+            eng = DedupEngine()
+            try:
+                for b in top:
+                    d_res = eng.ingest(
+                        "bounty",
+                        title=str(b.get("title") or ""),
+                        text=f"{b.get('repo', '')} {b.get('language', '')} {str(b.get('body_excerpt', ''))[:400]}",
+                        url=str(b.get("url") or ""),
+                        source=str(b.get("repo") or "github"),
+                        meta={"usd": b.get("usd"), "score": b.get("score")},
+                    )
+                    b["mentions"] = int(d_res.get("mentions") or 1)
+            finally:
+                eng.close()
+    except Exception:
+        pass
     LIVE_BOUNTIES_JSON.parent.mkdir(parents=True, exist_ok=True)
     LIVE_BOUNTIES_JSON.write_text(json.dumps(top, ensure_ascii=False, indent=2), encoding="utf-8")
     return top

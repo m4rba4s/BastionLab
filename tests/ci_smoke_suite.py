@@ -554,6 +554,57 @@ def test_core_static_integrity_and_autonomy_contracts() -> None:
     assert "is_pr_triage_turn" in loop_src and "proactive_events" in loop_src
     bctl_src = (ROOT / "skills" / "night-bounty" / "scripts" / "bounty_ctl.py").read_text(encoding="utf-8")
     assert "EXPENSIFY ASSIGNEE GATE" in bctl_src
+    mem_src = (ROOT / "core_extensions" / "agent_memory.py").read_text(encoding="utf-8")
+    assert "_run_hippocampal_pre_consolidation" in mem_src
+
+
+def test_dedup_and_hippocampal_dream_engine() -> None:
+    import tempfile as _tf
+    sys.path.insert(0, str(ROOT / "skills" / "synapse-insight" / "scripts"))
+    ded = _load("ci_dedup_engine", "skills/synapse-insight/scripts/dedup_engine.py")
+    drm = _load("ci_dream_consolidator", "skills/synapse-insight/scripts/dream_consolidator.py")
+
+    # 1. URL canonicalization strips UTM/tracking params & extracts deterministic hard anchors
+    u1 = ded.canonicalize_url("https://www.profesia.sk/praca/eset/O12345/?utm_source=tg&fbclid=abc#apply")
+    u2 = ded.canonicalize_url("https://profesia.sk/praca/eset/O12345?gh_src=xyz")
+    assert u1 == u2 and "utm_source" not in u1 and "fbclid" not in u1
+    assert ded.extract_hard_anchor("exploit", title="New Linux eBPF PoC for cve-2026-4242") == "cve:CVE-2026-4242"
+    assert ded.extract_hard_anchor("bounty", url="https://github.com/acme/core/issues/77") == "gh:acme/core#77"
+    assert ded.extract_hard_anchor("job", company="ESET s.r.o.", title="Senior Linux Security Engineer (4500 EUR, Remote)") == "job:eset:senior linux security engineer"
+
+    with _tf.TemporaryDirectory() as td:
+        td_p = Path(td)
+        db = td_p / "semantic_memory.db"
+        eng = ded.DedupEngine(db_path=db, use_redis=False)
+        try:
+            # 2. Job cross-board deduplication (UTM + same company/role + semantic paraphrase)
+            j1 = eng.ingest("job", title="Senior Linux Kernel Security Engineer (4500 EUR)", text="Bratislava eBPF Rust", url="https://profesia.sk/praca/eset/O99?utm_source=mail", company="ESET", source="profesia_sk")
+            j2 = eng.ingest("job", title="Senior Linux Kernel Security Engineer (Remote)", text="Slovakia eBPF Rust", url="https://nofluffjobs.com/job/eset-linux-sec?ref=abc", company="ESET s.r.o.", source="nofluffjobs")
+            j3 = eng.ingest("job", title="Frontend React Designer", text="Figma CSS UI", url="https://jobs.cz/rpd/888", company="WebShop", source="jobs_cz")
+            assert not j1["is_duplicate"] and j1["mentions"] == 1
+            assert j2["is_duplicate"] and j2["record_id"] == j1["record_id"] and j2["mentions"] == 2
+            assert len(j2["urls"]) == 2 and "nofluffjobs" in j2["sources"]
+            assert not j3["is_duplicate"] and j3["record_id"] != j1["record_id"]
+
+            # 3. Exploit/PoC 3-source CVE & semantic merge (trending heat counter)
+            e1 = eng.ingest("exploit", title="Linux io_uring UAF privilege escalation CVE-2026-9001", text="kernel exploit PoC ringbuf", url="https://github.com/alice/cve-2026-9001", source="github")
+            e2 = eng.ingest("exploit", title="Analysis of CVE-2026-9001 io_uring kernel exploit", text="privilege escalation writeup", url="https://secblog.example/io-uring-9001?utm_medium=rss", source="blog")
+            e3 = eng.ingest("exploit", title="Linux io_uring UAF privilege escalation exploit PoC", text="kernel exploit PoC ringbuf writeup", url="https://news.example/io-uring-uaf", source="rss")
+            assert not e1["is_duplicate"]
+            assert e2["is_duplicate"] and e2["record_id"] == e1["record_id"] and e2["mentions"] == 2
+            assert e3["is_duplicate"] and e3["record_id"] == e1["record_id"] and e3["mentions"] == 3 and e3["trending"]
+        finally:
+            eng.close()
+
+        # 4. Tier 3: Hippocampal Dream Consolidation + Boredom-Driven Serendipity Seeder
+        (td_p / "memory").mkdir(parents=True, exist_ok=True)
+        (td_p / "memory" / "MEMORY.md").write_text("## Kernel Defense\nAegis-eBPF kernel firewall telemetry\n", encoding="utf-8")
+        res = drm.consolidate_hippocampus(db_path=db, workspace=td_p, boredom_override=0.72, persist_digest=True)
+        assert res["items_analyzed"] == 3 and res["clusters_count"] >= 2
+        assert len(res["serendipity_seeds"]) >= 1
+        digest_file = td_p / "memory" / "dream_digest.md"
+        assert digest_file.is_file() and (digest_file.stat().st_mode & 0o777) == 0o600
+        assert "Boredom-Driven Serendipity Seeds" in digest_file.read_text(encoding="utf-8")
 
 
 def main() -> int:
@@ -572,6 +623,7 @@ def main() -> int:
     check("[CI-12] Smart GitHub Bounty Engine (OpSec comment gate, protocol claim & CI log parser)", test_smart_gh_bounty_engine)
     check("[CI-13] Adaptive Slovak & EU Legal Counsel (statute parser, § extractor & SK/RU/EN Anti-Slop gate)", test_slovak_legal_counsel_engine)
     check("[CI-14] Full-repo AST undefined-name/bare-except gate, Markdown hygiene & core autonomy contracts", test_core_static_integrity_and_autonomy_contracts)
+    check("[CI-15] 3-Layer Redis/Cosine Deduplication & Hippocampal Dream Mode + Boredom Seeder", test_dedup_and_hippocampal_dream_engine)
     print(f"\n📊 CI RESULT: {passed} PASSED, {failed} FAILED")
     return 0 if failed == 0 else 1
 

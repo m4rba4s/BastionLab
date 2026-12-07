@@ -587,10 +587,12 @@ def compute_and_inject_affect(
             f"Стабильное подкрепление успешных решений (`Happiness={happiness_pct}%`). Проверяй факты инструментами и выдавай чистый продакшн-код."
         )
 
-    # Trigger background zero-token Serendipity scan if Boredom threshold crossed (max once per 4h)
+    # Trigger background zero-token Serendipity + Hippocampal Dream Consolidation if Boredom threshold crossed (max once per 4h)
     last_serendipity_ts = float(prev.get("last_serendipity_ts", 0.0))
     if trigger_serendipity and (now - last_serendipity_ts) >= 14400.0:
         insight_script = workspace / "skills" / "synapse-insight" / "scripts" / "insight_engine.py"
+        dream_script = workspace / "skills" / "synapse-insight" / "scripts" / "dream_consolidator.py"
+        fired = False
         if insight_script.is_file():
             try:
                 subprocess.Popen(
@@ -598,9 +600,21 @@ def compute_and_inject_affect(
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                last_serendipity_ts = now
+                fired = True
             except Exception:
                 pass
+        if dream_script.is_file():
+            try:
+                subprocess.Popen(
+                    ["python3", str(dream_script), "consolidate", "--quiet"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                fired = True
+            except Exception:
+                pass
+        if fired:
+            last_serendipity_ts = now
 
     today_str = time.strftime("%Y-%m-%d", time.gmtime(now))
     last_backup_date = prev.get("last_backup_date", "")

@@ -488,26 +488,53 @@ def _fetch_lever(slug: str, query: str) -> list[dict[str, Any]]:
     return out
 
 
-def _seen_urls() -> set[str]:
-    seen: set[str] = set()
+def _load_dedup_helpers() -> tuple[Any, Any, Any]:
+    syn_scripts = WORKSPACE / "skills" / "synapse-insight" / "scripts"
+    if syn_scripts.is_dir() and str(syn_scripts) not in sys.path:
+        sys.path.insert(0, str(syn_scripts))
+    try:
+        from dedup_engine import DedupEngine, canonicalize_url, extract_hard_anchor
+        return DedupEngine, canonicalize_url, extract_hard_anchor
+    except Exception:
+        return None, (lambda u: (u or "").rstrip("/").lower()), (lambda *_a, **_kw: "")
+
+
+def _seen_urls_and_anchors() -> tuple[set[str], set[str]]:
+    _, canon_fn, anchor_fn = _load_dedup_helpers()
+    seen_urls: set[str] = set()
+    seen_anchors: set[str] = set()
     if SENT_LOG_JSON.is_file():
         try:
             for r in json.loads(SENT_LOG_JSON.read_text(encoding="utf-8")):
                 if isinstance(r, dict):
                     for k in ("url", "to"):
                         if r.get(k):
-                            seen.add(str(r[k]).rstrip("/").lower())
+                            seen_urls.add(canon_fn(str(r[k])))
+                            seen_urls.add(str(r[k]).rstrip("/").lower())
+                    anc = anchor_fn("job", url=str(r.get("url") or ""), title=str(r.get("role") or r.get("title") or ""), company=str(r.get("company") or ""))
+                    if anc.startswith("job:"):
+                        seen_anchors.add(anc)
         except Exception:
             pass
     if VAULT_JSON.is_file():
         try:
             v = json.loads(VAULT_JSON.read_text(encoding="utf-8"))
             for r in v.values():
-                if isinstance(r, dict) and r.get("url"):
-                    seen.add(str(r["url"]).rstrip("/").lower())
+                if isinstance(r, dict):
+                    if r.get("url"):
+                        seen_urls.add(canon_fn(str(r["url"])))
+                        seen_urls.add(str(r["url"]).rstrip("/").lower())
+                    anc = anchor_fn("job", url=str(r.get("url") or ""), title=str(r.get("role") or ""), company=str(r.get("company") or ""))
+                    if anc.startswith("job:"):
+                        seen_anchors.add(anc)
         except Exception:
             pass
-    return seen
+    return seen_urls, seen_anchors
+
+
+def _seen_urls() -> set[str]:
+    urls, _ = _seen_urls_and_anchors()
+    return urls
 
 
 def hunt_live_jobs(
@@ -519,39 +546,78 @@ def hunt_live_jobs(
     if "all" in active_regions:
         active_regions = {"sk", "cz", "pt", "eu"}
 
-    seen = _seen_urls()
+    DedupCls, canon_fn, anchor_fn = _load_dedup_helpers()
+    seen_urls, seen_anchors = _seen_urls_and_anchors()
+    dedup_eng = DedupCls() if DedupCls is not None else None
     found: list[dict[str, Any]] = []
+    by_rec_id: dict[int, dict[str, Any]] = {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-        futs = []
-        if "sk" in active_regions:
-            futs.append(pool.submit(_fetch_profesia_sk, query))
-        if "cz" in active_regions:
-            futs.append(pool.submit(_fetch_jobs_cz, query))
-        if "pt" in active_regions:
-            futs.append(pool.submit(_fetch_itjobs_pt, query))
-            futs.append(pool.submit(_fetch_landing_jobs_pt, query))
-        if active_regions & {"sk", "cz", "eu"}:
-            futs.append(pool.submit(_fetch_nofluffjobs, query))
-        if "eu" in active_regions:
-            for s in GREENHOUSE_BOARDS:
-                futs.append(pool.submit(_fetch_greenhouse, s, query))
-            for s in ASHBY_BOARDS:
-                futs.append(pool.submit(_fetch_ashby, s, query))
-            for s in LEVER_BOARDS:
-                futs.append(pool.submit(_fetch_lever, s, query))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            futs = []
+            if "sk" in active_regions:
+                futs.append(pool.submit(_fetch_profesia_sk, query))
+            if "cz" in active_regions:
+                futs.append(pool.submit(_fetch_jobs_cz, query))
+            if "pt" in active_regions:
+                futs.append(pool.submit(_fetch_itjobs_pt, query))
+                futs.append(pool.submit(_fetch_landing_jobs_pt, query))
+            if active_regions & {"sk", "cz", "eu"}:
+                futs.append(pool.submit(_fetch_nofluffjobs, query))
+            if "eu" in active_regions:
+                for s in GREENHOUSE_BOARDS:
+                    futs.append(pool.submit(_fetch_greenhouse, s, query))
+                for s in ASHBY_BOARDS:
+                    futs.append(pool.submit(_fetch_ashby, s, query))
+                for s in LEVER_BOARDS:
+                    futs.append(pool.submit(_fetch_lever, s, query))
 
-        for f in concurrent.futures.as_completed(futs):
-            try:
-                for item in f.result():
-                    norm = item["url"].rstrip("/").lower()
-                    if norm not in seen:
-                        seen.add(norm)
+            for f in concurrent.futures.as_completed(futs):
+                try:
+                    for item in f.result():
+                        c_url = canon_fn(item["url"])
+                        job_anc = anchor_fn("job", url=item["url"], title=item.get("title", ""), company=item.get("company", ""))
+                        if c_url in seen_urls or (job_anc.startswith("job:") and job_anc in seen_anchors):
+                            continue
+                        seen_urls.add(c_url)
+                        if job_anc.startswith("job:"):
+                            seen_anchors.add(job_anc)
+
+                        # Tier 1 + Tier 2 semantic cross-board merge via DedupEngine
+                        if dedup_eng is not None:
+                            try:
+                                d_res = dedup_eng.ingest(
+                                    "job",
+                                    title=str(item.get("title") or ""),
+                                    text=f"{item.get('company', '')} {item.get('location', '')}",
+                                    url=item["url"],
+                                    company=str(item.get("company") or ""),
+                                    source=str(item.get("ats") or "portal"),
+                                    meta={"region": item.get("region"), "score": item.get("score")},
+                                )
+                                rid = int(d_res.get("record_id") or 0)
+                                item["mentions"] = int(d_res.get("mentions") or 1)
+                                item["alt_urls"] = d_res.get("urls") or [c_url]
+                                if rid and rid in by_rec_id:
+                                    # Same job found on multiple boards in this sweep — merge into best copy!
+                                    existing = by_rec_id[rid]
+                                    existing["mentions"] = max(int(existing.get("mentions") or 1), item["mentions"])
+                                    existing["alt_urls"] = item["alt_urls"]
+                                    if item["score"] > existing["score"]:
+                                        existing["score"] = item["score"]
+                                    continue
+                                if rid:
+                                    by_rec_id[rid] = item
+                            except Exception:
+                                pass
                         found.append(item)
-            except Exception:
-                continue
+                except Exception:
+                    continue
+    finally:
+        if dedup_eng is not None:
+            dedup_eng.close()
 
-    found.sort(key=lambda x: x["score"], reverse=True)
+    found.sort(key=lambda x: (x["score"], int(x.get("mentions") or 1)), reverse=True)
     # Balance output across SK / CZ / PT / EU so one board never crowds out regional targets
     top: list[dict[str, Any]] = []
     comp_counts: dict[str, int] = {}
@@ -569,7 +635,7 @@ def hunt_live_jobs(
             bucket = reg_buckets.get(reg) or []
             while bucket:
                 cand = bucket.pop(0)
-                u_norm = cand["url"].rstrip("/").lower()
+                u_norm = canon_fn(cand["url"])
                 if u_norm in added_urls:
                     continue
                 comp = cand["company"]

@@ -332,6 +332,14 @@ BUILTIN_COMMAND_SPECS: tuple[BuiltinCommandSpec, ...] = (
         accepts_args=True,
     ),
     BuiltinCommandSpec(
+        "/dedup",
+        "3-Layer Redis/Cosine Deduplication & Hippocampal Dream Consolidation (Zero-Token)",
+        "Inspect absorbed duplicates, run semantic cosine search, prune stale noise, or trigger hippocampal Dream clustering (`/dedup [stats|search <q>|prune|dream|consolidate]`).",
+        "layers",
+        "[stats|search|prune|dream|consolidate]",
+        accepts_args=True,
+    ),
+    BuiltinCommandSpec(
         "/purple",
         "Purple-APT Triad: Web3/Systems Audit, CISA KEV & Sigma/YARA/eBPF Forge (Zero-Token)",
         "Run authorized Web3/Systems SAST, Sherlock/Code4rena USDC contest radar, CISA KEV intel & Sigma/YARA/Suricata/eBPF rule forge (`/purple [status|contests|kev|audit <repo>|detect <cve>|chain <repo>]`).",
@@ -3351,6 +3359,37 @@ def register_builtin_commands(router: CommandRouter) -> None:
             content=content[:3900],
         )
 
+    async def cmd_dedup(ctx: CommandContext) -> OutboundMessage:
+        """Zero-token 3-Layer Deduplication & Hippocampal Dream Consolidation (`/dedup`)."""
+        import shlex
+        workspace = ctx.loop.workspace
+        scripts_dir = workspace / "skills" / "synapse-insight" / "scripts"
+        raw = ctx.args.strip()
+        try:
+            argv = shlex.split(raw) if raw else ["stats"]
+            if argv[0].lower() in ("dream", "consolidate"):
+                script = scripts_dir / "dream_consolidator.py"
+                sub_argv = ["status"] if argv[0].lower() == "dream" and len(argv) == 1 else ["consolidate", *argv[1:]]
+            else:
+                script = scripts_dir / "dedup_engine.py"
+                sub_argv = argv
+            proc = await asyncio.create_subprocess_exec(
+                "python3",
+                str(script),
+                *sub_argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+            content = out.decode("utf-8", errors="replace").strip() or "✅ Выполнено."
+        except Exception as e:
+            content = f"⚠️ Ошибка Dedup & Dream Engine (/dedup): {e}"
+        return OutboundMessage(
+            channel=ctx.msg.channel,
+            chat_id=ctx.msg.chat_id,
+            content=content[:3900],
+        )
+
     router.exact("/key", cmd_key)
     router.prefix("/key ", cmd_key)
     router.exact("/approve", cmd_approve)
@@ -3379,6 +3418,8 @@ def register_builtin_commands(router: CommandRouter) -> None:
     router.prefix("/legal ", cmd_legal)
     router.exact("/law", cmd_legal)
     router.prefix("/law ", cmd_legal)
+    router.exact("/dedup", cmd_dedup)
+    router.prefix("/dedup ", cmd_dedup)
     router.exact("/purple", cmd_purple)
     router.prefix("/purple ", cmd_purple)
     router.exact("/contests", cmd_contests)

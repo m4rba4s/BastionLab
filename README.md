@@ -6,10 +6,10 @@
 [![Architecture](https://img.shields.io/badge/Architecture-4--Container%20Isolated%20Stack-0f172a?style=flat-square)](#architecture)
 [![Sandbox](https://img.shields.io/badge/Sandbox-nftables%20%2B%20RO%20RootFS%20%2B%20SELinux%20:Z-16a34a?style=flat-square)](#security--trust-boundaries)
 [![Cognitive Bus](https://img.shields.io/badge/Cognitive%20Bus-Redis%20Lua%20%2B%20NetworkX%20ABC-2563eb?style=flat-square)](#1-cognitive--affective-engine-synapse-redis--affect-pid)
-[![Self-Tests](https://img.shields.io/badge/Self--Tests-96%2F96%20PASS-059669?style=flat-square)](#measured-verification--stress-benchmarks)
+[![Self-Tests](https://img.shields.io/badge/Self--Tests-97%2F97%20PASS-059669?style=flat-square)](#measured-verification--stress-benchmarks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-eab308?style=flat-square)](LICENSE)
 
-> **BastionLab** is a self-hosted, defense-in-depth multi-container laboratory for **autonomous security research, Web3 & systems auditing (Solidity, Solana/Anchor, Rust, C/C++, Go, eBPF, RE/Z3), detection engineering (Sigma, YARA, Suricata, eBPF), real-time GitHub bounty engineering, and adaptive Slovak/EU legal research** — combining container isolation, kernel-level `nftables` egress filtering, adversarial Sidecar-to-Core RPC trust boundaries (`V1`–`V6`), single-owner Telegram 2FA lockdown with interactive inline keyboards, 5-minute Fix-First GitHub PR/CI triage, zero-token cron execution, anti-amnesia deterministic operational state injection, an experimental Redis-backed affective controller, and automated GitHub Actions OpSec & AST CI.
+> **BastionLab** is a self-hosted, defense-in-depth multi-container laboratory for **autonomous security research, Web3 & systems auditing (Solidity, Solana/Anchor, Rust, C/C++, Go, eBPF, RE/Z3), detection engineering (Sigma, YARA, Suricata, eBPF), real-time GitHub bounty engineering, biomimetic hippocampal memory consolidation, and adaptive Slovak/EU legal research** — combining container isolation, kernel-level `nftables` egress filtering, adversarial Sidecar-to-Core RPC trust boundaries (`V1`–`V6`), single-owner Telegram 2FA lockdown with interactive inline keyboards, 5-minute Fix-First GitHub PR/CI triage, 3-layer Redis/Cosine semantic deduplication, zero-token cron execution, anti-amnesia deterministic operational state injection, an experimental Redis-backed affective controller, and automated GitHub Actions OpSec & AST CI.
 
 ---
 
@@ -38,6 +38,7 @@ flowchart LR
 | **`/gh`** | `skills/night-bounty/scripts/gh_smart_bounty.py` | 5m `HTTP 304` GitHub `/notifications` inbox, monorepo Git-Trees/Code-Search `study`, protocol-aware `claim`, exact GitHub Actions `ci` error log extractor |
 | **`/bounty`** | `skills/night-bounty/scripts/bounty_ctl.py` | Paid OSS code-bounty radar, Worker-first `stage`/`brief`/`package`/`approve`, Expensify Assignee Gate, Reputation/OpSec diff gate |
 | **`/purple`** | `skills/purple-apt/scripts/purple_ops.py` | Unified Purple-APT Triad: Sherlock/Code4rena USDC contests, live CISA KEV, multi-lang Web3/Systems SAST, Sigma/YARA/Suricata/eBPF forge |
+| **`/dedup`** | `skills/synapse-insight/scripts/dedup_engine.py`, `dream_consolidator.py` | 3-Layer Redis O(1) Anchor/SimHash + SQLite L2-Sparse Cosine Merge (`stats`, `search`, `prune`) + Hippocampal Dream Consolidation (`dream`, `consolidate`) |
 | **`/legal`**, **`/law`** | `skills/sk-legal-counsel/scripts/sk_law_research.py` | Live Slovak Republic `Ústava SR (460/1992 Zb.)` & `Slov-Lex` statute/paragraph fetcher, topic-routed full-text search & `SK/RU/EN` Anti-Slop gate |
 | **`/worker`** | `skills/bounty-worker/scripts/worker_ctl.py` | Isolated Fedora 44 polyglot build/test RPC, multi-file read & multi-pattern grep |
 | **`/browse`** | `skills/stealth-browser/scripts/browser_ctl.py` | Patchright + Xvfb anti-detect sandbox, passive HTTP proxy tap, OTP noVNC captcha fallback, offline CDP PDF renderer |
@@ -48,7 +49,7 @@ flowchart LR
 
 ## Key Components
 
-### 1. Cognitive & Affective Engine (`Synapse-Redis` + Affect PID + Live Ground Truth)
+### 1. Cognitive, Affective & Hippocampal Dream Engine (`Synapse-Redis` + Affect PID + 3-Layer Dedup)
 Rather than treating agent state as decorative prompt text, BastionLab models 4 continuous-time control variables (`boredom`, `excitement`, `anger`, `happiness` $\in [0, 1]$) atomically inside Redis via Lua exponential decay:
 
 $$E_i(t) = \operatorname{clamp}_{[0, 1]}\!\left(E_i(t_0)\,e^{-\lambda_i \Delta t} + \Delta I_i\right)$$
@@ -56,7 +57,8 @@ $$E_i(t) = \operatorname{clamp}_{[0, 1]}\!\left(E_i(t_0)\,e^{-\lambda_i \Delta t
 Discrete turn-delta signature tracking prevents sliding-window integral windup, and control states directly modulate execution:
 - **`Anger >= 0.60` (`ANGER_PIVOT`)**: Caps `max_iterations` (`25 -> 10`) and enforces a strategy pivot to break repetitive tool-failure loops; active recovery damping releases the cap after clean tool execution (automatically bypassed in locked code-bounty sessions).
 - **`Excitement >= 0.68` (`EXCITEMENT_FLOW`)**: Elevates reasoning effort on the default model tier without escalating to expensive flagship models.
-- **`Boredom >= 0.60` (`SERENDIPITY_MODE`)**: Triggers a zero-token background associative scan.
+- **`Boredom >= 0.60` (`SERENDIPITY_MODE`)**: Triggers zero-token Swanson ABC associative scanning AND **Hippocampal Dream Consolidation** (`dream_consolidator.py`), self-proposing fresh research topics at the intersection of trending clusters and long-term memory.
+- **3-Layer Biomimetic Deduplication (`dedup_engine.py` + `/dedup`)**: (1) Microsecond Redis O(1) ingress gate (UTM-stripped canonical URL, hard anchors `CVE-YYYY-NNNNN` / `gh:owner/repo#num` / `job:company:role`, 64-bit SimHash); (2) SQLite `0600` 4096-dim L2-normalized sparse cosine merge gate (`job: 0.84`, `exploit/news: 0.82`, `bounty/code: 0.90`) that merges multi-source URLs and increments `mentions` heat instead of spawning duplicates; (3) **Dream Mode Hippocampal Clustering** (`dream_consolidator.py` + `core_extensions/agent_memory.py`) that collapses 48h vector echoes into compressed insights, prunes stale noise, and bridges clusters with `MEMORY.md`.
 - **Deterministic Anti-Amnesia State (`core_extensions/context.py` + `working_memory.py`)**: Injects a `< 1 ms`, zero-token `[LIVE OPERATIONAL GROUND TRUTH]` snapshot on every turn directly from disk (submitted PR ledger, PR review & CI error inbox, active builder sandboxes, fresh radar leads, pinned cross-model directives) — preventing post-compaction hallucinations across session resets or model switches.
 - **0.8 µs Graceful Fallback**: If `synapse-redis` is unreachable, [`synapse_redis.py`](core_extensions/synapse_redis.py) trips a 5-second negative circuit breaker and degrades transparently to pure-Python local decay ($\Delta_{\max} = 0.000000$ parity).
 
@@ -98,11 +100,11 @@ See [`SECURITY.md`](SECURITY.md) for the full containment architecture, **Sideca
 
 ## Measured Verification & Stress Benchmarks
 
-Self-tested across **10 automated zero-token V&V and CI suites (`96/96` assertions)** in [`tests/`](tests/):
+Self-tested across **10 automated zero-token V&V and CI suites (`97/97` assertions)** in [`tests/`](tests/):
 
 | Contour | Verification Test | Measured Result | Status |
 | :--- | :--- | :--- | :---: |
-| **`GITHUB-CI`** | Standalone zero-container CI suite (`tests/ci_smoke_suite.py` + `scripts/audit_release.py` + `compileall` + `bash -n` via `.github/workflows/ci.yml`) | **14/14** security, OpSec, diff-gate, sniper, pulse, Self-Evolution 2.0, Purple-APT, Smart GitHub, Legal Counsel & Full-Repo AST/Contract checks in **`< 0.6 s`** | PASS |
+| **`GITHUB-CI`** | Standalone zero-container CI suite (`tests/ci_smoke_suite.py` + `scripts/audit_release.py` + `compileall` + `bash -n` via `.github/workflows/ci.yml`) | **15/15** security, OpSec, diff-gate, sniper, pulse, Self-Evolution 2.0, Purple-APT, Smart GitHub, Legal Counsel, 3-Layer Dedup/Dream & Full-Repo AST checks in **`< 0.7 s`** | PASS |
 | **`PR-AUTONOMY`** | Autonomous GitHub PR Review Inbox, `<untrusted_github_doc>` isolation, wakeup quota gates, Reputation/OpSec diff gate, Expensify sniper & scanner FP shield (`tests/pr_review_autonomy_vv_suite.py`) | **8/8** assertions passed (`0` leaked sandbox tags, `0` Rust `fn exec` FPs) | PASS |
 | **`QUOTA-HEAL`** | Free-Tier `limit: 0` `0 ms` bypass, fail-closed zero-token cron fast-path confinement, key-tier redaction (`tests/test_quota_self_healing.py`) | **8/8** assertions passed | PASS |
 | **`ATS-REHYDRATE`** | ATS auto-rehydrate on `410/404`, 7-day TTL, duplicate `(company, role)` shield, zero-token approve (`tests/ats_rehydrate_and_approve_vv_suite.py`) | **7/7** assertions passed | PASS |

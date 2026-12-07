@@ -27,7 +27,7 @@ for KEY in AEGIS_BROWSER_TOKEN SYNAPSE_REDIS_PASS BOUNTY_WORKER_TOKEN; do
 done
 chmod 600 .env
 
-mkdir -p -m 700 data/workspace/skills browser_state/{profiles,staged,shots,staging} synapse_state worker_state/{repos,cache,exchange,home}
+mkdir -p -m 700 data/workspace/{skills,income,memory,research/legal_cache,legal_drafts} browser_state/{profiles,staged,shots,staging} synapse_state worker_state/{repos,cache,exchange,home}
 [ -f data/config.json ] || cp config.example.json data/config.json
 chmod 600 data/config.json
 

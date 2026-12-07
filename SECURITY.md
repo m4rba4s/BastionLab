@@ -1,6 +1,6 @@
 # BastionLab Security & Trust Boundary Model
 
-BastionLab is designed around **defense-in-depth containment** under the assumption that external webpages, GitHub issues, third-party repository build scripts (`build.rs`, `setup.py`, `package.json`), and prompt observations are potentially adversarial.
+BastionLab is designed around **defense-in-depth containment** under the assumption that external webpages, GitHub issues, third-party repository build scripts (`build.rs`, `setup.py`, `package.json`), legal websites, and prompt observations are potentially adversarial.
 
 ## Enforced Containment Boundaries
 
@@ -20,7 +20,7 @@ BastionLab is designed around **defense-in-depth containment** under the assumpt
 
 4. **Browser Isolation & Two-Phase Action Locks (`aegis-browser`)**
    - Post-connect `response.server_addr()` DNS-rebinding verification, WebRTC UDP leak mitigation, `service_workers="block"`, and `<untrusted_browser_observation>` wrapping.
-   - Explicit Two-Phase Human Approval is required before external ATS submissions (`/browse approve <id>`) or GitHub PR pushes (`/bounty approve <id>`).
+   - Explicit Two-Phase Human Approval is required before external ATS submissions (`/browse approve <id>`), GitHub PR pushes (`/bounty approve <id>`), or public GitHub issue claims (`/gh send-claim <id>`).
 
 5. **Credential Hygiene**
    - `core_extensions/key_tier.py` redacts API tokens from provider exceptions before logging or chat delivery.
@@ -29,13 +29,11 @@ BastionLab is designed around **defense-in-depth containment** under the assumpt
 
 6. **Sidecar-to-Core RPC Trust-Boundary Hardening (`V1`–`V6`)**
    Assuming any sidecar (`bounty-builder-sandbox`, `aegis-browser`, or `synapse-redis`) is compromised and actively attempts to pivot into Core (`nanobot`):
-   - **V1 (`git apply` / Symlink / Git-Hook Injection)**: `skills/night-bounty/scripts/bounty_ctl.py` validates every sidecar-returned unified diff (`_validate_safe_unified_diff`: 512 KB cap, rejecting NUL bytes, binary patches, symlink/gitlink modes `120*`/`160*`, Git C-quoted octal path escapes `"b/.git/..."`, `..`, absolute paths, and `.git`/`.gitmodules` targets) and executes `git -c core.symlinks=false -c core.hooksPath=/dev/null apply --check -` before applying.
+   - **V1 (`git apply` / Symlink / Git-Hook Injection)**: `skills/night-bounty/scripts/bounty_ctl.py` validates every sidecar-returned unified diff (`_validate_safe_unified_diff`: 512 KB cap, rejecting NUL bytes, binary patches, symlink/gitlink modes `120*`/`160*`, Git C-quoted octal path escapes `"b/\056git/..."`, `..`, absolute paths, and `.git`/`.gitmodules` targets) and executes `git -c core.symlinks=false -c core.hooksPath=/dev/null apply --check -` before applying.
    - **V2 (Prompt-Injection Tag Breakout)**: Both `worker_ctl.py` and `browser_ctl.py` wrap untrusted sidecar outputs in `<untrusted_*>` delimiters and escape case-insensitive closing-tag breakout attempts (`</untrusted_*`) plus control/angle characters in URLs.
    - **V3 (Sidecar OOM Response Flood)**: All sidecar HTTP clients enforce bounded streaming reads (`2 MB` JSON cap in `worker_ctl.py` and `browser_ctl.py`; `12 MB` binary screenshot cap; `512 KB + 64 KB` cap in `bounty_ctl.py`), aborting with `HTTP 502` instead of exhausting Core's `2 GiB` memory limit.
    - **V4 (Malicious RESP2 Framing)**: `core_extensions/synapse_redis.py` caps RESP2 header lines (`64 KB`), bulk strings (`4 MB`), array lengths (`4096`), and nesting depth (`16`), immediately closing the socket and raising `SynapseRedisError` on frame abuse.
-   - **V5 (Malicious Browser Artifacts & PNG Decompression Bombs)**: `browser_ctl.py` validates `app_id`, `https?://` stage URLs, `screenshot_name` (no `..`/traversal), and strict `PNG
-
-` magic bytes. `send_tg_file.py` enforces `PIL.Image.MAX_IMAGE_PIXELS = 40_000_000` and fails closed on decompression bombs without uploading them.
+   - **V5 (Malicious Browser Artifacts & PNG Decompression Bombs)**: `browser_ctl.py` validates `app_id`, `https?://` stage URLs, `screenshot_name` (no `..`/traversal), and strict `\x89PNG\r\n\x1a\n` magic bytes. `send_tg_file.py` enforces `PIL.Image.MAX_IMAGE_PIXELS = 40_000_000` and fails closed on decompression bombs without uploading them.
    - **V6 (`bounty_id` Path Traversal)**: `bounty_ctl.py` enforces `^[A-Za-z0-9._-]{1,96}$` (no `..`) plus resolved `STAGED_DIR` containment checks in `cmd_package`, `cmd_approve`, and `cmd_cancel`.
 
 7. **Single-Owner Telegram Ingress & Egress Lockdown (`core_extensions/telegram_runtime.py`)**
@@ -45,6 +43,11 @@ BastionLab is designed around **defense-in-depth containment** under the assumpt
    - **Silent-Drop & Disabled Pairing (`allowPairing: false`)**: Unauthorized senders receive zero replies, zero pairing codes, and `pairing.json` approvals are ignored.
    - **Outbound `chat_id` Guard**: `send()` and `send_delta()` refuse delivery to any `chat_id` outside the authorized owner IDs even if an internal tool attempts redirection.
    - **External Forward Prompt Barrier**: Messages forwarded from external bots, users, or channels are isolated inside `<untrusted_forwarded_telegram_message>` with closing-tag breakout escaping.
+
+8. **Smart GitHub & Adaptive Legal Counsel Trust Boundaries**
+   - **Public Comment OpSec & Reputation Gate (`gh_smart_bounty.py`)**: `_validate_public_comment_safety()` fails closed on any outgoing GitHub comment containing API key/token signatures or leaked internal `<untrusted_*>` wrapper tags.
+   - **Assignee & Repository Compliance Gates (`bounty_ctl.py`)**: Blocks PR submission to AI-restricted repositories and enforces live `Expensify/App` assignee verification prior to opening PRs.
+   - **Untrusted External Law Text Isolation (`sk_law_research.py`)**: All scraped Slovak/EU statutory texts are wrapped inside `<untrusted_legal_source>` with closing-tag escaping, cached strictly with `0600` permissions, and checked by a fail-closed Anti-Slop gate before drafting.
 
 ## Explicit Scope & Residual Trust Boundaries (What This Does NOT Guarantee)
 

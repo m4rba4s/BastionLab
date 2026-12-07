@@ -463,6 +463,99 @@ def test_slovak_legal_counsel_engine() -> None:
     assert r_ok["ok"] and r_ok["score"] == 5
 
 
+def test_core_static_integrity_and_autonomy_contracts() -> None:
+    import ast as _ast
+    import builtins as _builtins
+
+    builtin_names = set(dir(_builtins)) | {
+        "__file__", "__name__", "__doc__", "__package__", "__spec__",
+        "annotations", "__builtins__", "TYPE_CHECKING",
+    }
+    py_count = 0
+    for py in sorted(ROOT.rglob("*.py")):
+        if ".git" in py.parts:
+            continue
+        py_count += 1
+        src = py.read_text(encoding="utf-8")
+        tree = _ast.parse(src, filename=str(py))
+        defined = set()
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Import):
+                for a in node.names:
+                    defined.add(a.asname or a.name.split(".")[0])
+            elif isinstance(node, _ast.ImportFrom):
+                for a in node.names:
+                    defined.add(a.asname or a.name)
+            elif isinstance(node, _ast.ClassDef):
+                defined.add(node.name)
+            elif isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                defined.add(node.name)
+                for arg in (node.args.args + node.args.posonlyargs + node.args.kwonlyargs):
+                    defined.add(arg.arg)
+                if node.args.vararg:
+                    defined.add(node.args.vararg.arg)
+                if node.args.kwarg:
+                    defined.add(node.args.kwarg.arg)
+            elif isinstance(node, _ast.Lambda):
+                for arg in (node.args.args + node.args.posonlyargs + node.args.kwonlyargs):
+                    defined.add(arg.arg)
+            elif isinstance(node, _ast.Assign):
+                for t in node.targets:
+                    for n in _ast.walk(t):
+                        if isinstance(n, _ast.Name):
+                            defined.add(n.id)
+            elif isinstance(node, _ast.AnnAssign) and isinstance(node.target, _ast.Name):
+                defined.add(node.target.id)
+            elif isinstance(node, (_ast.For, _ast.AsyncFor)):
+                for n in _ast.walk(node.target):
+                    if isinstance(n, _ast.Name):
+                        defined.add(n.id)
+            elif isinstance(node, (_ast.With, _ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars:
+                        for n in _ast.walk(item.optional_vars):
+                            if isinstance(n, _ast.Name):
+                                defined.add(n.id)
+            elif isinstance(node, _ast.ExceptHandler):
+                assert node.type is not None, f"Bare except in {py.relative_to(ROOT)}:{node.lineno}"
+                if node.name:
+                    defined.add(node.name)
+            elif isinstance(node, _ast.NamedExpr) and isinstance(node.target, _ast.Name):
+                defined.add(node.target.id)
+            elif isinstance(node, _ast.comprehension):
+                for n in _ast.walk(node.target):
+                    if isinstance(n, _ast.Name):
+                        defined.add(n.id)
+            elif isinstance(node, (_ast.Global, _ast.Nonlocal)):
+                defined.update(node.names)
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Attribute) and isinstance(node.value, _ast.Name) and isinstance(node.value.ctx, _ast.Load):
+                assert node.value.id in defined or node.value.id in builtin_names, (
+                    f"Undefined name `{node.value.id}` in {py.relative_to(ROOT)}:{node.lineno}"
+                )
+    assert py_count >= 70, f"Expected >=70 audited Python files, got {py_count}"
+
+    # Markdown hygiene: zero accidental raw binary/control bytes (e.g. unescaped PNG magic)
+    for md in sorted(ROOT.rglob("*.md")):
+        if ".git" in md.parts:
+            continue
+        raw_md = md.read_bytes()
+        for bad_b in (b"\x00", b"\x1a", b"\x89PNG"):
+            assert bad_b not in raw_md, f"Raw binary/control byte {bad_b!r} in {md.relative_to(ROOT)}"
+
+    # Core autonomy & safety contract checks
+    fb_src = (ROOT / "core_extensions" / "fallback_provider.py").read_text(encoding="utf-8")
+    assert "import os" in fb_src and "last_used_model" in fb_src
+    tg_src = (ROOT / "core_extensions" / "telegram_manifest.py").read_text(encoding="utf-8")
+    assert "inline_keyboards: bool = True" in tg_src
+    aff_src = (ROOT / "core_extensions" / "affect.py").read_text(encoding="utf-8")
+    assert "CODE_BOUNTY_HYDROGEN_KEYWORDS" in aff_src and "LEGAL_COUNSEL_KEYWORDS" in aff_src and "build_legal_counsel_directive" in aff_src
+    loop_src = (ROOT / "core_extensions" / "agent_loop.py").read_text(encoding="utf-8")
+    assert "is_pr_triage_turn" in loop_src and "proactive_events" in loop_src
+    bctl_src = (ROOT / "skills" / "night-bounty" / "scripts" / "bounty_ctl.py").read_text(encoding="utf-8")
+    assert "EXPENSIFY ASSIGNEE GATE" in bctl_src
+
+
 def main() -> int:
     print("🧪 [BASTIONLAB STANDALONE ZERO-CONTAINER CI SUITE]")
     check("[CI-1] Fail-closed OpSec release audit (0 leaked credentials)", test_opsec_release_audit)
@@ -478,6 +571,7 @@ def main() -> int:
     check("[CI-11] Purple-APT Triad SAST FP shields, SSRF clone guard & Sigma/YARA/Suricata/eBPF forge", test_purple_apt_triad)
     check("[CI-12] Smart GitHub Bounty Engine (OpSec comment gate, protocol claim & CI log parser)", test_smart_gh_bounty_engine)
     check("[CI-13] Adaptive Slovak & EU Legal Counsel (statute parser, § extractor & SK/RU/EN Anti-Slop gate)", test_slovak_legal_counsel_engine)
+    check("[CI-14] Full-repo AST undefined-name/bare-except gate, Markdown hygiene & core autonomy contracts", test_core_static_integrity_and_autonomy_contracts)
     print(f"\n📊 CI RESULT: {passed} PASSED, {failed} FAILED")
     return 0 if failed == 0 else 1
 

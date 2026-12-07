@@ -51,5 +51,5 @@ COPY --chown=nanobot:nanobot core_extensions/telegram_manifest.py /home/nanobot/
 COPY --chown=nanobot:nanobot core_extensions/telegram_runtime.py /home/nanobot/.local/lib/python3.12/site-packages/nanobot/channels/telegram/runtime.py
 
 WORKDIR /home/nanobot
-# Telegram plugin ставится на старте (nanobot сам доустановит зависимости канала)
+# Enable Telegram channel plugin on boot before launching nanobot gateway
 CMD ["sh", "-c", "nanobot plugins enable telegram; exec nanobot gateway"]

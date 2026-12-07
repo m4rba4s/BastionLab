@@ -2156,6 +2156,8 @@ class AgentLoop:
             cron_argv = self._extract_safe_cron_script(self.workspace, raw)
             if cron_argv is not None:
                 logger.info("Zero-token cron script fast-path: {}", " ".join(cron_argv))
+                out_txt = ""
+                rc = 0
                 try:
                     proc = await asyncio.create_subprocess_exec(
                         *cron_argv,
@@ -2163,8 +2165,10 @@ class AgentLoop:
                         stderr=asyncio.subprocess.STDOUT,
                     )
                     out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-                    out_txt = out_bytes.decode("utf-8", errors="replace").strip() or "✅ Cron script completed."
+                    rc = int(proc.returncode or 0)
+                    out_txt = out_bytes.decode("utf-8", errors="replace").strip()
                 except Exception as exc:
+                    rc = 1
                     out_txt = f"⚠️ Zero-token cron script error: {exc}"
                 if any(s in " ".join(cron_argv) for s in ("gh_smart_bounty.py", "github_monitor.py")):
                     try:
@@ -2177,10 +2181,15 @@ class AgentLoop:
                             await self.bus.publish_inbound(wake_msg)
                     except Exception as exc:
                         logger.warning("Proactive 5m GitHub Triage wakeup failed: {}", exc)
+                # Respect --quiet / --quiet-if-clean scripts: do not spam Telegram with empty completion noise
+                if not out_txt and rc == 0:
+                    logger.debug("Zero-token cron script completed silently: {}", " ".join(cron_argv))
+                    ctx.outbound = None
+                    return True
                 ctx.outbound = OutboundMessage(
                     channel=ctx.msg.channel,
                     chat_id=ctx.msg.chat_id,
-                    content=out_txt[:3900],
+                    content=(out_txt or f"⚠️ Cron script exited with rc={rc}")[:3900],
                     metadata={**dict(ctx.msg.metadata or {}), "render_as": "text"},
                 )
                 return True

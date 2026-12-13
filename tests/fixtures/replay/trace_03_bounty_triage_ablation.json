@@ -1,0 +1,31 @@
+{
+  "fixture_id": "trace_03_bounty_triage_ablation",
+  "description": "Deterministic PoC verification in sandbox with evidence export & ablation metrics",
+  "sidecar": "bounty-worker",
+  "image_digest": "fedora44-worker@sha256:3333333333333333",
+  "steps": [
+    {
+      "method": "POST",
+      "endpoint": "/v1/exec",
+      "req_payload": {
+        "workspace_id": "ws_audit_poc",
+        "command": "pytest -q tests/test_auth_boundary.py"
+      },
+      "resp_payload": {
+        "ok": true,
+        "exit_code": 0,
+        "stdout": "3 passed in 0.19s",
+        "stderr": ""
+      },
+      "exit_status": 200,
+      "duration_ms": 210
+    }
+  ],
+  "ablation": {
+    "baseline_iterations": 14,
+    "pid_on_iterations": 9,
+    "baseline_cost_eur": 0.85,
+    "pid_on_cost_eur": 0.52,
+    "outcome": "poc_verified"
+  }
+}

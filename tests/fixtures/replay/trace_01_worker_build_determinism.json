@@ -1,0 +1,49 @@
+{
+  "fixture_id": "trace_01_worker_build_determinism",
+  "description": "Deterministic Rust/Python build verification inside bounty-builder-sandbox",
+  "sidecar": "bounty-worker",
+  "image_digest": "fedora44-worker@sha256:1111111111111111",
+  "steps": [
+    {
+      "method": "POST",
+      "endpoint": "/v1/exec",
+      "req_payload": {
+        "workspace_id": "ws_demo_rust",
+        "command": "cargo test --quiet",
+        "api_key": "AQ.MOCK_TEST_KEY_REPLAY_01"
+      },
+      "resp_payload": {
+        "ok": true,
+        "exit_code": 0,
+        "stdout": "test result: ok. 14 passed; 0 failed;",
+        "stderr": ""
+      },
+      "exit_status": 200,
+      "duration_ms": 410
+    },
+    {
+      "method": "POST",
+      "endpoint": "/v1/exec",
+      "req_payload": {
+        "workspace_id": "ws_demo_rust",
+        "command": "cargo test --quiet",
+        "api_key": "AQ.MOCK_TEST_KEY_REPLAY_01"
+      },
+      "resp_payload": {
+        "ok": true,
+        "exit_code": 0,
+        "stdout": "test result: ok. 14 passed; 0 failed;",
+        "stderr": ""
+      },
+      "exit_status": 200,
+      "duration_ms": 395
+    }
+  ],
+  "ablation": {
+    "baseline_iterations": 8,
+    "pid_on_iterations": 6,
+    "baseline_cost_eur": 0.42,
+    "pid_on_cost_eur": 0.31,
+    "outcome": "merged"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "fixture_id": "trace_02_browser_404_loop_abort",
+  "description": "Repeated HTTP 404 SUBMIT_BUTTON_NOT_FOUND triggers PID loop-abort early vs baseline retries",
+  "sidecar": "aegis-browser",
+  "image_digest": "aegis-browser@sha256:2222222222222222",
+  "steps": [
+    {
+      "method": "POST",
+      "endpoint": "/v1/approve",
+      "req_payload": {
+        "app_id": "app_fixture_002",
+        "token": "ghp_MOCKTESTTOKEN_REPLAY_02"
+      },
+      "resp_payload": {
+        "error": "SUBMIT_BUTTON_NOT_FOUND",
+        "status": 404
+      },
+      "exit_status": 404,
+      "duration_ms": 92
+    }
+  ],
+  "ablation": {
+    "baseline_iterations": 25,
+    "pid_on_iterations": 10,
+    "baseline_cost_eur": 1.38,
+    "pid_on_cost_eur": 0.54,
+    "outcome": "aborted"
+  }
+}

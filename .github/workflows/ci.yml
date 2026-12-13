@@ -63,6 +63,11 @@ jobs:
       - name: Run KPI Ledger & Cost Breaker Smoke Verification
         run: python3 -B scripts/kpi_report.py --smoke
 
+      - name: Run BastionLab Standalone Product CLI, Funnel, Scope-Guard & SARIF Suite
+        run: |
+          python3 -B tests/test_bastion_product_cli.py
+          python3 -B -m bastion demo
+
       - name: Publish CI Summary
         if: always()
         run: |

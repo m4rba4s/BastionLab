@@ -23,3 +23,10 @@ __pycache__/
 .pytest_cache/
 dist/
 build/
+
+# Local runtime state & SQLite databases
+memory/
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

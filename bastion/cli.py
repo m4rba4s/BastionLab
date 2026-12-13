@@ -118,7 +118,7 @@ def cmd_demo(_args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
         scan = aud.scan_target(root)
-        ref = bc.refute_scan_report(scan, root)
+        ref = bc.refute_scan_report(scan, root, db_path=root / "mem.db")
         sarif = findings_to_sarif(ref["survived"])
         print(
             f"[2/4] SAST + Blind Refutation: raw={scan['total_findings']} -> "
@@ -207,7 +207,8 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
     import web3_systems_auditor as aud
 
     scan = aud.scan_target(args.target, max_findings=args.max_findings)
-    ref = bc.refute_scan_report(scan, args.target)
+    with tempfile.TemporaryDirectory(prefix="bastion_ac_") as _td:
+        ref = bc.refute_scan_report(scan, args.target, db_path=Path(_td) / "ephemeral.db")
     sarif_doc = findings_to_sarif(ref["survived"])
     if args.sarif:
         Path(args.sarif).write_text(json.dumps(sarif_doc, indent=2) + "\n", encoding="utf-8")
